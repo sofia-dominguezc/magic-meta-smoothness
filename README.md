@@ -90,8 +90,8 @@ vector-Jacobian product for MAGIC:
 | [main.py](main.py) | the CLI (`new`, `train`, `retrain`, `magic`, `prune`) and `Experiment`, which builds everything from `config.json` |
 | [src/magic.py](src/magic.py) | `Magic`: the training loop, checkpoint replay, and the backward pass; `TrainLog`: training with logging, checkpoints and resume |
 | [src/objective.py](src/objective.py) | the loss as a function of the params; Hessian-vector products; eval-set gradients |
-| [src/optimizers.py](src/optimizers.py) | `OptimState` and the first-order optimizers, the learning-rate schedule |
-| [src/second_order.py](src/second_order.py) | optimizers that use Hessians: `SharpnessState`, `NewtonState`, `EdgeFlowState`, `CentralFlowState` |
+| [src/optimizers.py](src/optimizers.py) | `OptimState` and the first-order optimizers (incl. `EdgeFlowState`: Hessian-vector products by finite differences of gradients), the learning-rate schedule |
+| [src/second_order.py](src/second_order.py) | optimizers that use Hessians: `SharpnessState`, `NewtonState`, `CentralFlowState` |
 | [src/lobpcg.py](src/lobpcg.py), [src/minres.py](src/minres.py), [src/sdcp.py](src/sdcp.py) | eigensolver, linear solver, and the small dense complementarity solver (with its implicit derivative) |
 | [src/models.py](src/models.py), [src/data.py](src/data.py) | μP models (MLP, CNN/ResNet, ViT); datasets (MNIST, CIFAR-10, a synthetic majority task), subsets and loaders |
 | [experiments/](experiments/) | scripts that run on experiment directories: `evaluate`, `sweep`, `tune_lr`, `centralflow_vs_gd`, `edgeflow_vs_gd`, `drift`, `eig_tol`, `replot`, … |

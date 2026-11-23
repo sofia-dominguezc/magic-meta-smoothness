@@ -46,8 +46,8 @@ from src.data import DATASETS, Dataset, Images, Loader
 from src.magic import Magic, TrainLog, backprop_logged, to_device
 from src.objective import LOSSES, Objective
 from src.models import MODELS
-from src.optimizers import AdamState, HeunState, LRSchedule, NoisySGDState, OptimState, SGDMomentumState, SGDState
-from src.second_order import CentralFlowState, EdgeFlowState, NewtonState, SecondOrderState, SharpnessState
+from src.optimizers import AdamState, EdgeFlowState, HeunState, LRSchedule, NoisySGDState, OptimState, SGDMomentumState, SGDState
+from src.second_order import CentralFlowState, NewtonState, SecondOrderState, SharpnessState
 from src.logging import Logger, fig_title
 
 
@@ -455,7 +455,7 @@ def retrain_shard(exp_dir, device, compile, kind, alphas, n_subsets, vmap_limit,
     all_runs = {(alpha, i): exp_dir / "retrained" / retrained_dirname(kind, alpha, i) for alpha in alphas for i in range(n_subsets)}  # -> dir
     all_runs = dict(list(all_runs.items())[shard[0] :: shard[1]])
     runs = {key: d for key, d in all_runs.items() if not (d / "final.pt").exists()}
-    limit = 1 if isinstance(exp.init_state, SecondOrderState) else vmap_limit or len(runs) or 1  # (a second-order step can't be vmapped)
+    limit = 1 if isinstance(exp.init_state, (SecondOrderState, EdgeFlowState)) else vmap_limit or len(runs) or 1  # (a second-order step can't be vmapped)
     if runs:
         click.echo(f"training {len(runs)} perturbed models" + (f" in chunks of {limit}" if limit < len(runs) else "") + (f" on {device}" if shard[1] > 1 else ""))
     for c in range(0, len(runs), limit):

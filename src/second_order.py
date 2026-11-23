@@ -1,4 +1,4 @@
-"""The optimizer states whose step uses Hessian-vector products (`SecondOrderState`): sharpness-aware, Edge Flow, central flow and Newton steps."""
+"""The optimizer states whose step uses Hessian-vector products (`SecondOrderState`): sharpness-aware, central flow and Newton steps."""
 
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -8,7 +8,7 @@ import torch
 from torch import Tensor
 from torch.func import grad, grad_and_value, jvp
 
-from src.minres import minres
+from src.sdcp import minres
 from src.lobpcg import flatten, hessian_eigs, unflatten
 from src.objective import HVP, hvp_from_forward, hvp_from_grads
 from src.optimizers import Forward, OptimState, StepOutput, dict_zip
@@ -72,9 +72,6 @@ PairFn = Callable[[dict[str, Tensor], dict[str, Tensor]], tuple[Tensor, dict[str
 
 @dataclass(kw_only=True)
 class SecondOrderState(OptimState):
-    aux = ("stats",)
-    stats: dict[str, Tensor] = field(default_factory=dict)
-
     def step(self, t: int, forward_fn: Forward, create_graph: bool = False) -> tuple[Self, *StepOutput]:
         """The grads always have their graph (for the HVPs); `create_graph` is of the HVPs"""
         loss, out = forward_fn(self.params)
@@ -129,64 +126,6 @@ class SharpnessState(SecondOrderState):
     def precond(self, t: int) -> Mapping[str, Tensor | float]:
         """The step size with the last step's sharpness (0 before the first step)"""
         return {k: self.lr(t) * 2 / self.stats["sharpness"] for k in self.params}
-
-
-@dataclass(kw_only=True)
-class EdgeFlowState(SecondOrderState):
-    """Edge Flow (Marion 2026, Algorithm 1): `lr` is the modeled GD learning rate eta
-    update is 1/2 * (grad(params + eps * eigvec) + grad(params - eps * eigvec))
-    `eigvec` (a power iteration) and `eps` (grows iff sharpness > 2 / eta)"""
-
-    SUBSTEPS: ClassVar[int] = 4
-    MIN_EPS: ClassVar[float] = 1e-4
-
-    groups = ("params", "eigvec", "eps")
-    eigvec: dict[str, Tensor] = field(default_factory=dict)  # None -> random unit
-    eps: dict[str, Tensor] = field(default_factory=dict)  # {"eps": []}; None -> MIN_EPS
-
-    def __post_init__(self):
-        super().__post_init__()
-        p = next(iter(self.params.values()))
-        if not self.eigvec:
-            g = torch.Generator().manual_seed(0)
-            noise = {k: torch.randn(p.shape, generator=g, dtype=torch.float32).to(p.device, p.dtype) for k, p in self.params.items()}
-            norm = torch.sqrt(sum((v * v).sum() for v in noise.values()))
-            self.eigvec = {k: v / norm for k, v in noise.items()}
-        if not self.eps:
-            self.eps = {"eps": torch.full((), self.MIN_EPS, dtype=p.dtype, device=p.device)}
-        if not self.stats:
-            nan = torch.tensor(float("nan"), dtype=p.dtype, device=p.device)
-            self.stats = {"sharpness": nan, "eps": self.eps["eps"].detach(), "center_loss": nan}
-
-    def step(self, t: int, forward_fn: Forward, create_graph: bool = False) -> tuple[Self, *StepOutput]:
-        """The loss and grads are averaged over the endpoints `params` +- eps * eigvec; the outputs are at `params`"""
-        eps = self.eps["eps"]
-        left, right = [
-            {k: p + sign * eps * v for k, (p, v) in dict_zip(self.params, self.eigvec).items()} for sign in (1, -1)
-        ]
-        loss = (forward_fn(left)[0] + forward_fn(right)[0]) / 2
-        center_loss, out = forward_fn(self.params)
-        grads = torch.autograd.grad(loss, self.params, create_graph=create_graph)
-        center_grads = torch.autograd.grad(center_loss, self.params, create_graph=True)
-
-        H_eigvec = hvp_from_grads(center_grads, self.params)(self.eigvec, create_graph=create_graph)
-        sharpness = torch.stack([hv.pow(2).sum() for hv in H_eigvec.values()]).sum().sqrt()  # |H eigvec|: keeps eigvec unit
-        rho = self.lr(t) / self.SUBSTEPS  # Edge-Flow step size
-        params = {k: p - rho * (g + self.wd * p) for k, (p, g) in dict_zip(self.params, grads).items()}
-        eigvec = {k: hv / sharpness for k, hv in H_eigvec.items()}
-        eps = (eps * (1 + rho * (sharpness - 2 / self.lr(t)))).clamp_min(self.MIN_EPS)
-
-        stats = {"sharpness": sharpness.detach(), "eps": eps.detach(), "center_loss": center_loss.detach()}
-        new_state = replace(self, params=params, eigvec=eigvec, eps={"eps": eps}, stats=stats)
-        return new_state, center_grads, loss, out
-
-    def precond(self, t: int) -> Mapping[str, Tensor | float]:
-        return {k: self.lr(t) / self.SUBSTEPS for k in self.params}
-
-    @property
-    def stability_threshold(self) -> float:
-        """2 / eta on the scale of the step rho"""
-        return 2 / self.SUBSTEPS
 
 
 @dataclass(kw_only=True)
@@ -419,11 +358,12 @@ class CentralFlowState(SecondOrderState):
             critical = {k: v[:n_critical] for k, v in eigvecs.items()}
             curvatures, curvature_grads = self._pair_curvatures(self._pair_fns(forward_fn, grads), critical)
             params, X = self._flow_update(t, grads, curvatures, curvature_grads)
+        variances = torch.linalg.eigvalsh(X.detach()).flip(0).to(eigvals)  # along each oscillation direction, largest first
         stats = {f"eig/{i + 1}": eig for i, eig in enumerate(eigvals)} | {
             "eig_iters": torch.full_like(eigvals[0], eig_iters),
             "n_critical": torch.full_like(eigvals[0], n_critical),
-            "oscillation": X.detach().trace().to(eigvals),  # GD's mean loss is ~ loss + oscillation / lr
-        }
+            "oscillation": variances.sum(),  # GD's mean loss is ~ loss + oscillation / lr
+        } | {f"oscillation/{i + 1}": variance for i, variance in enumerate(variances)}
         return replace(
             self, params=params, eigvecs=self._warm_start(eigvecs, n_critical),
             curvatures={"curvatures": curvatures},

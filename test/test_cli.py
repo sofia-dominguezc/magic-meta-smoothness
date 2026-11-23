@@ -86,7 +86,7 @@ def test_start_and_randn(tmp_path):
     ]:
         result = runner.invoke(main, args, catch_exceptions=False)
         assert result.exit_code == 0, result.output
-    assert set(torch.load(tmp_path / "full_model" / "final.pt", weights_only=True)) == {"params", "lr", "wd"}
+    assert set(torch.load(tmp_path / "full_model" / "final.pt", weights_only=True)) == {"params", "lr", "wd", "stats"}
     logged = torch.load(tmp_path / "full_model" / "metrics.pt", weights_only=True)
     assert "tangent/params/out.weight" in logged and logged["loss"]["step"][0] == 6 and "test_loss" not in logged
     assert logged["grad_hess/vHv"]["step"].tolist() == [6, 9] and all(torch.isfinite(logged[f"{d}_hess/{k}"]["value"]).all() for d in ("grad", "tangent", "ema") for k in ("Hv", "vHv"))
@@ -95,7 +95,7 @@ def test_start_and_randn(tmp_path):
     pert = torch.load(tmp_path / "retrained" / "randn_0.01_2" / "perturbation.pt", weights_only=True)
     assert (tmp_path / "retrained" / "randn_0.01_2" / "final.pt").exists() and (pert["kind"], pert["alpha"]) == ("randn", 0.01)
     assert pert["weights"].shape == (512,) and not torch.equal(pert["weights"], torch.ones(512))
-    assert set(torch.load(tmp_path / "full_model" / "start.pt", weights_only=True)) == {"params", "lr", "wd"}
+    assert set(torch.load(tmp_path / "full_model" / "start.pt", weights_only=True)) == {"params", "lr", "wd", "stats"}
     assert torch.load(tmp_path / "full_model" / "metrics.pt", weights_only=True)["loss"]["step"][0] == 6  # no log before `start`
     results = evaluate(tmp_path, show=False)
     assert [(g["kind"], g["alpha"], len(g["runs"])) for g in results["groups"]] == [("randn", 0.01, 3)]
@@ -173,6 +173,7 @@ def test_centralflow(tmp_path):
     assert (logged["n_critical"]["value"] == 1).all()
     torch.testing.assert_close(logged["eig/1"]["value"][4:12], torch.ones(8), rtol=1e-2, atol=0)  # on the edge (batches 1 and 2)
     assert (logged["oscillation"]["value"][:12] > 0).all()
+    torch.testing.assert_close(logged["oscillation/1"]["value"], logged["oscillation"]["value"])  # a single critical direction
     lin = torch.load(tmp_path / "magic" / "5_examples_0" / "linearization.pt", weights_only=True)
     assert torch.isfinite(lin["d_weights"]).all() and (lin["d_weights"] != 0).any()
 

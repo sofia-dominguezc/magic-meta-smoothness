@@ -6,7 +6,7 @@ them together. Rerunning with more learning rates trains only the new ones: an l
 `--seeds n`: each lr trains the models of init seeds init_seed, ..., init_seed + n - 1 (of the template) vmapped together, in
 one run (`n_seeds` of its config; DIR/lr<lr>/full_model/metrics.png: the mean of the seeds, +- 2 std dashed; metrics_seeds.png
 next to it, for every run of several seeds: one line per seed, see `plot_seed_curves`); a reused run of
-fewer seeds is an error, of more: its first n seeds. Every statistic is of the EMA of the params of decay 0.9 ("test_<name>/ema_short",
+fewer seeds uses all its seeds, of more: its first n seeds. Every statistic is of the EMA of the params of decay 0.9 ("test_<name>/ema_short",
 the power-function EMA is not trained), per seed; the best seed of an lr is the one of the highest max test acc. Saves:
 - DIR/lr_tuning.json: per lr, per seed: the min test loss, the max test acc and its step, their mean over the seeds and the
   interval of the middle 95% of the seeds (2.5th to 97.5th percentile); the best seed, the best lr (of the highest mean max test acc)
@@ -102,12 +102,13 @@ SUMMARY_PANELS = (("min_test_loss", "min test loss", "linear"), ("max_test_acc",
 def plot_seeds_summary(lrs: list[float], stats: dict[float, dict[str, list]], best_lr: float, title: str, path: Path) -> plt.Figure:
     """lr_tuning.png: min test loss, max test acc and its step vs lr: each seed light blue, their mean with the interval of their middle 95%"""
     fig, axes = plt.subplots(1, 3, figsize=(13.5, 3.8), layout="constrained")
-    n_seeds = len(stats[lrs[0]]["max_test_acc"])
+    counts = sorted({len(stats[lr]["max_test_acc"]) for lr in lrs})
+    n_seeds, seeds_label = counts[-1], str(counts[0]) if len(counts) == 1 else f"{counts[0]}-{counts[-1]}"
     for ax, (key, name, yscale) in zip(axes, SUMMARY_PANELS):
         if n_seeds > 1:
             ax.plot(*zip(*[(lr, value) for lr in lrs for value in stats[lr][key]]), "o", ms=3, color="lightblue", label="seeds", zorder=1)
         means, lows, highs = (np.array(values) for values in zip(*[mean_interval(stats[lr][key]) for lr in lrs]))
-        label = f"EMA (decay {EMA_DECAY:g})" + (f": mean of {n_seeds} seeds, middle 95% of the seeds" if n_seeds > 1 else "")
+        label = f"EMA (decay {EMA_DECAY:g})" + (f": mean of {seeds_label} seeds, middle 95% of the seeds" if n_seeds > 1 else "")
         ax.errorbar(lrs, means, yerr=[means - lows, highs - means], fmt="o-", ms=5, capsize=3, color="C0", label=label)
         ax.axvline(best_lr, color="gray", ls="--", lw=0.8)
         ax.set(xscale="log", xlabel="lr", ylabel=name, yscale=yscale)
@@ -157,8 +158,6 @@ def main(exp_dir: Path, lrs: str, steps: str | None, seeds: int, runs: tuple[Pat
         run_dir = exp_dir / f"lr{lr:g}"
         if (run_dir / "full_model" / "metrics.pt").exists():
             cfg = load_config(run_dir)
-            if cfg.n_seeds < seeds:
-                raise click.UsageError(f"{run_dir} has {cfg.n_seeds} seed(s), not {seeds}: delete it (or the link) to retrain it")
             click.echo(f"lr {lr:g}: reusing {run_dir} ({cfg.n_steps} steps, {cfg.n_seeds} seed(s))")
         else:
             cfg = replace(template, lr=lr, n_steps=n_steps, n_seeds=seeds)
@@ -168,7 +167,7 @@ def main(exp_dir: Path, lrs: str, steps: str | None, seeds: int, runs: tuple[Pat
             with click.Context(train) as ctx:
                 ctx.invoke(train, exp_dir=run_dir, device=device, compile=compile, eval_every=eval_every, n_test=n_test, ema_gamma=0,
                            ema_decay=EMA_DECAY, checkpoint_every=checkpoint_every, show=False)
-        run_seeds[lr] = [cfg.init_seed + k for k in range(seeds)]
+        run_seeds[lr] = [cfg.init_seed + k for k in range(min(cfg.n_seeds, seeds))]
         metrics = total_norms(torch.load(run_dir / "full_model" / "metrics.pt", weights_only=True))
         run_steps[lr] = cfg.n_steps
         if not (run_dir / "full_model" / "final.pt").exists():  # still training (or killed): its steps so far
@@ -178,15 +177,15 @@ def main(exp_dir: Path, lrs: str, steps: str | None, seeds: int, runs: tuple[Pat
         if cfg.n_seeds > 1:
             plot_seed_curves(metrics, [cfg.init_seed + k for k in range(cfg.n_seeds)],
                              f"{cfg.model} on {cfg.dataset}, {cfg.optimizer} lr {cfg.lr:g}, {cfg.n_seeds} seeds", run_dir / "full_model" / "metrics_seeds.png")
-        run_metrics[lr] = first_seeds(metrics, seeds)
+        run_metrics[lr] = first_seeds(metrics, len(run_seeds[lr]))
 
     stats = {lr: seed_stats(run_metrics[lr]) for lr in lr_list}
-    best_index = {lr: max(range(seeds), key=lambda k: stats[lr]["max_test_acc"][k]) for lr in lr_list}
+    best_index = {lr: max(range(len(run_seeds[lr])), key=lambda k: stats[lr]["max_test_acc"][k]) for lr in lr_list}
     best_seed = {lr: run_seeds[lr][best_index[lr]] for lr in lr_list}
     summaries = {lr: {key: mean_interval(values) for key, values in stats[lr].items()} for lr in lr_list}  # (mean, low, high)
     best_lr = max(lr_list, key=lambda lr: summaries[lr]["max_test_acc"][0])
     for lr in lr_list:
-        click.echo(f"  lr {lr:g}: {run_steps[lr]} steps, mean of {seeds} seed(s) [middle 95%]: " + ", ".join(
+        click.echo(f"  lr {lr:g}: {run_steps[lr]} steps, mean of {len(run_seeds[lr])} seed(s) [middle 95%]: " + ", ".join(
             f"{key.replace('_', ' ')} {mean:.4g} [{low:.4g}, {high:.4g}]" for key, (mean, low, high) in summaries[lr].items()))
     steps_list = [run_steps[lr] for lr in lr_list]
     summary = {"lrs": lr_list, "steps": steps_list, "ema_decay": EMA_DECAY, "seeds": [run_seeds[lr] for lr in lr_list],
@@ -199,7 +198,9 @@ def main(exp_dir: Path, lrs: str, steps: str | None, seeds: int, runs: tuple[Pat
     torch.save({"train": run_metrics, "magic": {}}, exp_dir / "lr_tuning_runs.pt")
 
     steps_label = f"{steps_list[0]} steps" if len(set(steps_list)) == 1 else f"{min(steps_list)}-{max(steps_list)} steps"
-    title = f"{template.model} on {template.dataset}, {template.optimizer}, {steps_label}" + ("" if seeds == 1 else f", {seeds} seeds") \
+    seed_counts = sorted({len(run_seeds[lr]) for lr in lr_list})
+    seeds_label = str(seed_counts[0]) if len(seed_counts) == 1 else f"{seed_counts[0]}-{seed_counts[-1]}"
+    title = f"{template.model} on {template.dataset}, {template.optimizer}, {steps_label}" + ("" if seeds == 1 else f", {seeds_label} seeds") \
         + ("".join(f"\nunfinished: lr {lr:g} ({n} steps so far)" for lr, n in unfinished.items()))
     norm_names = {"params", "grads"}
     best_runs = {lr: {name: {"step": m["step"], "value": m["value"][:, best_index[lr] if m["value"].shape[1] > 1 else 0]}  # (gpu_gb: one value per step)

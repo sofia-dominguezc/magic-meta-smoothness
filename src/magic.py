@@ -16,8 +16,8 @@ from src.data import Loader
 from src.lobpcg import hessian_eigs
 from src.logging import Logger, scaled_l2, total_l2
 from src.objective import HVP, Objective, hvp_from_grads, metrics
-from src.optimizers import OptimState, dict_zip
-from src.second_order import EdgeFlowState, NewtonState, SecondOrderState, SharpnessState
+from src.optimizers import EdgeFlowState, OptimState, dict_zip
+from src.second_order import NewtonState, SecondOrderState, SharpnessState
 
 
 class traceable[**P, Y, R]:
@@ -94,7 +94,7 @@ class Magic:
         batched = bool(self.objective.model_dims(state.params))
         if weights is not None and weights.ndim == 2 and not batched:
             state, batched = state.apply(lambda t: t.expand(len(weights), *t.shape).clone()), True
-        assert not (batched and isinstance(state, SecondOrderState)), "can't vmap a second-order step"
+        assert not (batched and isinstance(state, (SecondOrderState, EdgeFlowState))), "can't vmap a second-order or Edge Flow step"
         forward_fn = self.objective.forward
         if batched:
             vmapped = torch.func.vmap(forward_fn, in_dims=(0, None, None, None if weights is None else 0))
@@ -218,7 +218,7 @@ RESUMED = ("ema", "pema", "warm", "prev_grads")  # the fields of `TrainLog` a ki
 class TrainLog:
     """`Magic.train` with more logs (`train`): on top of its own (loss, metrics), one method per group, from the states and
     gradients it yields (`log`). Always on:
-    - the norms of "params" and "grads", the step's stats (second-order states), "gpu_gb" (peak memory of the step and its logs),
+    - the norms of "params" and "grads", the step's stats (if it has any), "gpu_gb" (peak memory of the step and its logs),
       "gpu_util" (% of the last ~second the GPU was busy, if pynvml is installed)
     - "lr" if scheduled
     - `log_grad_displacement`: "grad_displacement" = ||g_t - g_{t-1}|| / ||g_{t-1}|| of the batch gradients, logged at t
@@ -328,7 +328,7 @@ class TrainLog:
             self.logger.log_norms(t, "params", state.params, self.batched)
             self.logger.log_norms(t, "grads", grads, self.batched)
             self.log_grad_displacement(t, grads)
-        if isinstance(state, SecondOrderState) and t > self.start:  # the stats of step t - 1, which produced `state`
+        if t > self.start:  # the stats of step t - 1, which produced `state`
             self.logger.log(t - 1, **state.stats)
         self.log_emas(t, params, X, Y)
         if tangent is not None:
@@ -365,8 +365,11 @@ class TrainLog:
 
     def log_eigs(self, t: int, state: OptimState, grads: dict[str, Tensor] | None, params: dict[str, Tensor]):
         if self.stored and t > self.start:  # the eigenpair step t - 1 computed at s_{t-1}
-            assert isinstance(state, SecondOrderState)
-            for sign, name in self.stored.items():
+            assert isinstance(state, (SecondOrderState, EdgeFlowState))
+            if isinstance(state, EdgeFlowState):
+                ids = list(range(1, state.N_EIGS + 1))
+                self._log_eigenpairs(t - 1, ids, torch.stack([state.stats[f"sharpness/{i}"] for i in ids]), state.eigvecs)
+            for sign, name in () if isinstance(state, EdgeFlowState) else self.stored.items():
                 self._log_eigenpairs(t - 1, [sign], state.stats[name][None], {k: u[None] for k, u in state.eigvec.items()})
             self._log_threshold(t, state)
         if self.lobpcg and self._eig_step(t, grads) and t > self.start:
@@ -426,7 +429,7 @@ class TrainLog:
     def _log_threshold(self, t: int, state: OptimState):
         """"eig/threshold" = stability threshold / step size, if the step size is a scalar. A second-order state's `precond`
         uses the stats of the step that produced it (step t - 1, at s_{t-1}): logged at t - 1, like its eigenpair"""
-        if isinstance(state, SecondOrderState):
+        if isinstance(state, (SecondOrderState, EdgeFlowState)):
             if t == self.start:
                 return  # (no stats yet)
             t -= 1

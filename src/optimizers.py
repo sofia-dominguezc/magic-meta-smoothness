@@ -46,15 +46,16 @@ class LRSchedule:
 class OptimState:
     """All model + optimizer state tensors, organized into dict[str, Tensor] objects:
     - `groups`: the differentiable state (what MAGIC backpropagates through)
-    - `aux`: non-differentiable state, carried along detached
+    - `aux`: non-differentiable state, carried along detached (`stats`: the scalars a step logs, if any)
     """
 
     groups: ClassVar[tuple[str, ...]] = ("params",)
-    aux: ClassVar[tuple[str, ...]] = ()
+    aux: ClassVar[tuple[str, ...]] = ("stats",)
 
     params: dict[str, Tensor]  # model parameters
     lr: LRSchedule
     wd: float = 0.0  # weight decay
+    stats: dict[str, Tensor] = field(default_factory=dict)
 
     def __post_init__(self):
         if isinstance(self.lr, dict):  # saved by `asdict`
@@ -264,3 +265,118 @@ class HeunState(OptimState):
     @property
     def stability_threshold(self) -> float:
         return 2.0
+
+
+@dataclass(kw_only=True)
+class EdgeFlowState(OptimState):
+    """Edge Flow (Marion 2026, Algorithm 1) with two modifications:
+        - Track the top N_EIGS eigenvectors
+        - Approximate `Hv = (grad L(p + eps v) - grad L(p - eps v)) / (2 eps)`
+    The cost is `2 * N_EIGS` model calls per step; no higher derivatives.
+    """
+
+    N_EIGS: ClassVar[int] = 1
+    SUBSTEPS: ClassVar[int] = 1
+    MIN_EPS: ClassVar[float] = 1e-3
+
+    groups = ("params", "eigvecs", "sigma")
+    eigvecs: dict[str, Tensor] = field(default_factory=dict)  # {name: [k, *shape]} orthonormal
+    sigma: dict[str, Tensor] = field(default_factory=dict)  # {"sigma": [k]} noise std
+
+    def __post_init__(self):
+        super().__post_init__()
+        first = next(iter(self.params.values()))
+        if not self.eigvecs:
+            g = torch.Generator().manual_seed(0)
+            noise = [
+                {name: torch.randn(p.shape, generator=g, dtype=torch.float32).to(p.device, p.dtype) for name, p in self.params.items()}
+                for _ in range(self.N_EIGS)
+            ]
+            self.eigvecs = self._stacked(self._orthonormalize(noise)[0])
+        if not self.sigma:
+            self.sigma = {"sigma": torch.full((self.N_EIGS,), self.MIN_EPS, dtype=first.dtype, device=first.device)}
+        if not self.stats:
+            nan = torch.tensor(float("nan"), dtype=first.dtype, device=first.device)
+            self.stats = {f"sharpness/{i + 1}": nan for i in range(self.N_EIGS)} | {
+                f"sigma/{i + 1}": sigma.detach() for i, sigma in enumerate(self.sigma["sigma"].unbind())
+            }
+
+    @staticmethod
+    def _orthonormalize(vectors: Sequence[dict[str, Tensor]]) -> tuple[list[dict[str, Tensor]], Tensor]:
+        """Gram-Schmidt -> (orthonormal vectors, the norm [k] of each)
+        The norm is without its components along the previous ones"""
+        orthonormal: list[dict[str, Tensor]] = []
+        norms = []
+        for vector in vectors:
+            for previous in orthonormal:
+                overlap = torch.stack([(u * v).sum() for u, v in dict_zip(previous, vector).values()]).sum()
+                vector = {name: v - overlap * u for name, (u, v) in dict_zip(previous, vector).items()}
+            norms.append(torch.stack([v.pow(2).sum() for v in vector.values()]).sum().sqrt())
+            orthonormal.append({name: v / norms[-1] for name, v in vector.items()})
+        return orthonormal, torch.stack(norms)
+
+    @staticmethod
+    def _stacked(vectors: Sequence[dict[str, Tensor]]) -> dict[str, Tensor]:
+        """[{name: [*shape]}] -> {name: [k, *shape]}"""
+        return {name: torch.stack([vector[name] for vector in vectors]) for name in vectors[0]}
+
+    def _avg_step(
+        self, forward_fn: Forward, i: int, create_graph: bool = False
+    ) -> tuple[dict[str, Tensor], dict[str, Tensor], Tensor, Tensor]:
+        """The two points along eigvec i: 1/2 * (L(p + eps_i * v_i) + L(p - eps_i * v_i))"""
+        n_eigs = self.N_EIGS
+        offset = n_eigs**0.5 * self.sigma["sigma"][i]
+        left, right = (
+            {name: p + sign * offset * v[i]
+            for name, (p, v) in dict_zip(self.params, self.eigvecs).items()}
+            for sign in (1, -1)
+        )
+        (left_loss, left_out), (right_loss, right_out) = forward_fn(left), forward_fn(right)
+        left_grads, right_grads = (
+            torch.autograd.grad(point_loss.sum(), self.params, create_graph=create_graph)
+            for point_loss in (left_loss, right_loss)
+        )
+        grads = {
+            name: (lg + rg) / (2 * n_eigs)
+            for name, (lg, rg) in dict_zip(left_grads, right_grads).items()
+        }
+        H_eigvec = {
+            name: (lg - rg) / (2 * offset)
+            for name, (lg, rg) in dict_zip(left_grads, right_grads).items()
+        }
+        loss = (left_loss + right_loss) / (2 * n_eigs)
+        out = (left_out + right_out) / (2 * n_eigs)
+        return grads, H_eigvec, loss, out
+
+    def step(self, t: int, forward_fn: Forward, create_graph: bool = False) -> tuple[Self, *StepOutput]:
+        """The loss, outputs and grads are averaged over the points `params +- sqrt(N_EIGS) * sigma_i * eigvec_i`"""
+        n_eigs = self.N_EIGS
+        loss: Tensor | float = 0.0
+        out: Tensor | float = 0.0
+        grads = {name: torch.zeros_like(p) for name, p in self.params.items()}
+        H_eigvecs: list[dict[str, Tensor]] = []  # H eigvec_i by a finite difference of the grads
+        for i in range(n_eigs):
+            grads_i, eigvec_i, loss_i, out_i = self._avg_step(forward_fn, i, create_graph=create_graph)
+            grads = {k: g + gi for k, (g, gi) in dict_zip(grads, grads_i).items()}
+            H_eigvecs.append(eigvec_i)
+            loss = loss + loss_i
+            out = out + out_i
+
+        rho = self.lr(t) / self.SUBSTEPS  # Edge-Flow step size
+        params = {name: p - rho * (g + self.wd * p) for name, (p, g) in dict_zip(self.params, grads).items()}
+        eigvecs, sharpness = self._orthonormalize(H_eigvecs)  # sharpness_i = |H eigvec_i|
+        sigma = (self.sigma["sigma"] * (1 + rho * (sharpness - 2 / self.lr(t)))).clamp_min(self.MIN_EPS)
+
+        stats = {f"sharpness/{i + 1}": s for i, s in enumerate(sharpness.detach().unbind())} | {
+            f"sigma/{i + 1}": s for i, s in enumerate(sigma.detach().unbind())
+        }
+        new_state = replace(self, params=params, eigvecs=self._stacked(eigvecs), sigma={"sigma": sigma}, stats=stats)
+        return new_state, grads, loss, out
+
+    def precond(self, t: int) -> Mapping[str, Tensor | float]:
+        return {k: self.lr(t) / self.SUBSTEPS for k in self.params}
+
+    @property
+    def stability_threshold(self) -> float:
+        """2 / eta on the scale of the step rho"""
+        return 2 / self.SUBSTEPS

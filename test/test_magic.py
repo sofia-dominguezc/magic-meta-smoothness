@@ -10,8 +10,8 @@ from src.objective import cross_entropy, hvp_from_grads, Objective
 from src.lobpcg import hessian_eigs
 from src.magic import Magic, TrainLog, backprop_logged
 from src.models import MLP, Linear, ResNet, SimpleCNN, ViT
-from src.optimizers import AdamState, HeunState, LRSchedule, NoisySGDState, SGDMomentumState, SGDState
-from src.second_order import CentralFlowState, EdgeFlowState, NewtonState, SharpnessState
+from src.optimizers import AdamState, EdgeFlowState, HeunState, LRSchedule, NoisySGDState, SGDMomentumState, SGDState
+from src.second_order import CentralFlowState, NewtonState, SharpnessState
 from src.logging import Logger, scaled_l2
 
 
@@ -53,7 +53,11 @@ def backprop(magic, state, n_steps, eval_sets, **kwargs):
 
 def weighted_loss(magic, X, Y, w):
     """The `forward_fn` of a batch with the example weights `w`"""
-    return lambda p: ((w * cross_entropy(functional_call(magic.objective.model, p, (X,)), Y)).mean(), None)
+    def forward_fn(params):
+        logits = functional_call(magic.objective.model, params, (X,))
+        return (w * cross_entropy(logits, Y)).mean(), logits
+
+    return forward_fn
 
 
 @pytest.mark.parametrize("passes", [1, 2, 3])
