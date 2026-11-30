@@ -208,7 +208,7 @@ class AdamState(OptimState):
         beta1, beta2, n_steps, lr = *self.betas, t + 1, self.lr(t)
         bias_corrected = {k: v / (1 - beta2**n_steps) for k, v in second_moment.items()}
         return {
-            k: lr * self.lr_mults[k] / (1 - beta1**n_steps) / (v**0.5 + self.eps)
+            k: lr * self.lr_mults[k] / (1 - beta1**n_steps) / (v.sqrt() + self.eps)
             for k, v in bias_corrected.items()
         }
 
