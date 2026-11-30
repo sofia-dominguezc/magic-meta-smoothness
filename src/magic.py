@@ -269,7 +269,7 @@ class TrainLog:
         self.start = start
         self.batched = bool(self.magic.objective.model_dims(init_state.params))
         assert not (self.batched and (self.n_top_eigs or self.n_neg_eigs or self.curvature or self.tangent)), "a batched state logs no eigenvalues, curvature or tangent"
-        stepped = {1: "sharpness"} if isinstance(init_state, (SharpnessState, EdgeFlowState)) \
+        stepped = {1: "sharpness"} if isinstance(init_state, SharpnessState) \
             else {-1: "min_eig"} if isinstance(init_state, NewtonState) \
             else {}
         requested = ((1, self.n_top_eigs), (-1, self.n_neg_eigs))
@@ -281,7 +281,7 @@ class TrainLog:
             first, init_state = self._resume(init_state, stepper)
         trace = self.magic.train.trace(
             init_state, n_steps=start + n_steps - first, start=first, log=self.logger,
-            create_graph=bool(self.lobpcg) or self.curvature, stepper=stepper,
+            create_graph=(bool(self.lobpcg) or self.curvature) and not isinstance(init_state, EdgeFlowState), stepper=stepper,
         )
         tangent = getattr(stepper, "tangent", None)  # at `state`
         for t, state, grads in trace:
@@ -333,8 +333,9 @@ class TrainLog:
         self.log_emas(t, params, X, Y)
         if tangent is not None:
             self.logger.log_norms(t, "tangent", tangent)
-        self.log_eigs(t, state, grads, params)
-        self.log_curvature(t, state, grads, params, tangent)
+        hvp_fn = self._hvp_fn(t, state, grads, X, Y)
+        self.log_eigs(t, state, grads, params, hvp_fn)
+        self.log_curvature(t, state, grads, params, tangent, hvp_fn)
         self.log_test(t, grads is None, params)
         if grads is not None and X.is_cuda:
             self.logger.log(t, gpu_gb=torch.tensor(torch.cuda.max_memory_allocated() / 2**30))
@@ -363,17 +364,23 @@ class TrainLog:
             batch_metrics = {"loss": loss, **{k: m.mean(-1) for k, m in batch_metrics_fn(out, Y).items()}}
             self.logger.log(t, **{f"{k}/ema": m for k, m in batch_metrics.items()})
 
-    def log_eigs(self, t: int, state: OptimState, grads: dict[str, Tensor] | None, params: dict[str, Tensor]):
+    def _hvp_fn(self, t: int, state: OptimState, grads: dict[str, Tensor] | None, X: Tensor, Y: Tensor) -> HVP | None:
+        """The batch Hessian at step `t`, if it is logged (Edge Flow: at its params, not the points its gradients are averaged over)"""
+        if not ((self.lobpcg or self.curvature) and self._eig_step(t, grads)):
+            return None
+        if isinstance(state, EdgeFlowState):
+            return self.magic.objective.hvp_fn(state.params, X, Y)
+        return hvp_from_grads(grads, state.params)
+
+    def log_eigs(
+        self, t: int, state: OptimState, grads: dict[str, Tensor] | None, params: dict[str, Tensor], hvp_fn: HVP | None
+    ):
         if self.stored and t > self.start:  # the eigenpair step t - 1 computed at s_{t-1}
-            assert isinstance(state, (SecondOrderState, EdgeFlowState))
-            if isinstance(state, EdgeFlowState):
-                ids = list(range(1, state.N_EIGS + 1))
-                self._log_eigenpairs(t - 1, ids, torch.stack([state.stats[f"sharpness/{i}"] for i in ids]), state.eigvecs)
-            for sign, name in () if isinstance(state, EdgeFlowState) else self.stored.items():
+            assert isinstance(state, SecondOrderState)
+            for sign, name in self.stored.items():
                 self._log_eigenpairs(t - 1, [sign], state.stats[name][None], {k: u[None] for k, u in state.eigvec.items()})
             self._log_threshold(t, state)
-        if self.lobpcg and self._eig_step(t, grads) and t > self.start:
-            hvp_fn = hvp_from_grads(grads, state.params)
+        if self.lobpcg and hvp_fn is not None and t > self.start:
             for sign, k in self.lobpcg.items():
                 if sign not in self.warm:  # random start
                     g = torch.Generator().manual_seed(t)
@@ -385,11 +392,11 @@ class TrainLog:
                 self._log_threshold(t, state)
 
     def log_curvature(
-        self, t: int, state: OptimState, grads: dict[str, Tensor] | None, params: dict[str, Tensor], tangent: OptimState | None
+        self, t: int, state: OptimState, grads: dict[str, Tensor] | None, params: dict[str, Tensor], tangent: OptimState | None,
+        hvp_fn: HVP | None,
     ):
-        if not (self.curvature and self._eig_step(t, grads)):
+        if not (self.curvature and hvp_fn is not None):
             return
-        hvp_fn = hvp_from_grads(grads, state.params)
         directions = {"grad": {k: g.detach() for k, g in grads.items()},
                       "tangent": None if tangent is None else tangent.params,
                       "ema": None if self.ema is None or t == self.start else {k: p - e for k, (p, e) in dict_zip(params, self.ema).items()}}
@@ -429,7 +436,7 @@ class TrainLog:
     def _log_threshold(self, t: int, state: OptimState):
         """"eig/threshold" = stability threshold / step size, if the step size is a scalar. A second-order state's `precond`
         uses the stats of the step that produced it (step t - 1, at s_{t-1}): logged at t - 1, like its eigenpair"""
-        if isinstance(state, (SecondOrderState, EdgeFlowState)):
+        if isinstance(state, SecondOrderState):
             if t == self.start:
                 return  # (no stats yet)
             t -= 1

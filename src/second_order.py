@@ -91,6 +91,8 @@ class SharpnessState(SecondOrderState):
     """SGD with step size `lr * 2 / sharpness`.
     Sharpness is computed with its graph, allowing backprop through a step"""
 
+    N_ITERS: ClassVar[int] = 1  # update sharpness every N_ITERS
+    MAX_SHARPNESS: ClassVar[float] = 1000.0
     aux = ("eigvec", "stats")
     eigvec: dict[str, Tensor] = field(default_factory=dict)  # top eigenvector (warm start)
 
@@ -108,19 +110,28 @@ class SharpnessState(SecondOrderState):
             self.stats = {"sharpness": nan, "eig_iters": torch.zeros_like(nan)}
 
     def _update(self, t: int, grads: dict[str, Tensor], create_graph: bool = False) -> Self:
-        hvp_fn = hvp_from_grads(grads, self.params)
-        sharpness, eigvec, eig_iters = hessian_eigs(hvp_fn, self.eigvec, batched=False)
-        if create_graph:
-            H_eigvec = hvp_fn(eigvec, create_graph=True)
-            sharpness = torch.stack(  # S = v^T H v
-                [(v * Hv).sum() for v, Hv in dict_zip(eigvec, H_eigvec).values()]
-            ).sum()
+        if t % self.N_ITERS == 0:
+            hvp_fn = hvp_from_grads(grads, self.params)
+            sharpness, eigvec, eig_iters = hessian_eigs(hvp_fn, self.eigvec, batched=False)
+            assert sharpness.item() <= self.MAX_SHARPNESS, "sharpness threshold exceeded"
+            if create_graph:
+                H_eigvec = hvp_fn(eigvec, create_graph=True)
+                sharpness = torch.stack(  # S = v^T H v
+                    [(v * Hv).sum() for v, Hv in dict_zip(eigvec, H_eigvec).values()]
+                ).sum()
+        else:
+            sharpness, eig_iters, eigvec = (
+                self.stats["sharpness"], self.stats["eig_iters"], self.eigvec
+            )
         step_size = self.lr(t) * 2 / sharpness
         params = {
             k: p - step_size * (g + self.wd * p)
             for k, (p, g) in dict_zip(self.params, grads).items()
         }
-        stats = {"sharpness": sharpness.detach(), "eig_iters": torch.full_like(sharpness.detach(), eig_iters)}
+        stats = {
+            "sharpness": sharpness.detach(),
+            "eig_iters": torch.full_like(sharpness.detach(), eig_iters),
+        }
         return replace(self, params=params, eigvec=eigvec, stats=stats)
 
     def precond(self, t: int) -> Mapping[str, Tensor | float]:

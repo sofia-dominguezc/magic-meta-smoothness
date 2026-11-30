@@ -317,8 +317,6 @@ def retrained_dirname(kind: str, alpha: float, index: int) -> str:
     return f"{kind}_{alpha:g}_{index}"
 
 
-
-
 exp_dir = click.argument("exp_dir", type=click.Path(path_type=Path, file_okay=False))
 device_option = click.option("--device", type=str, default="cpu", show_default=True, help="cpu, cuda, or a number of GPUs (8): retrain trains the models in a process per GPU; centralflow splits LOBPCG's HVPs and, in the magic backward, the pairs of critical eigenvectors among them")
 compile_option = click.option("--compile/--no-compile", default=False, help="torch.compile the model forward of the training passes (train: only without second derivatives)")

@@ -270,18 +270,20 @@ class HeunState(OptimState):
 @dataclass(kw_only=True)
 class EdgeFlowState(OptimState):
     """Edge Flow (Marion 2026, Algorithm 1) with two modifications:
-        - Track the top N_EIGS eigenvectors
-        - Approximate `Hv = (grad L(p + eps v) - grad L(p - eps v)) / (2 eps)`
+        - Track the top N_EIGS eigenspace, with a full oscillation covariance on it
+        - Approximate `Hv = (grad L(p + v) - grad L(p - v)) / 2`
     The cost is `2 * N_EIGS` model calls per step; no higher derivatives.
     """
 
-    N_EIGS: ClassVar[int] = 1
+    N_EIGS: ClassVar[int] = 2
     SUBSTEPS: ClassVar[int] = 1
     MIN_EPS: ClassVar[float] = 1e-3
 
     groups = ("params", "eigvecs", "sigma")
-    eigvecs: dict[str, Tensor] = field(default_factory=dict)  # {name: [k, *shape]} orthonormal
-    sigma: dict[str, Tensor] = field(default_factory=dict)  # {"sigma": [k]} noise std
+    # {name: [k, *shape]} orthonormal basis of the eigenspace
+    eigvecs: dict[str, Tensor] = field(default_factory=dict)
+    # {"sigma": [k, k]} upper triangular: the covariance in the eigenspace is sigma^T sigma
+    sigma: dict[str, Tensor] = field(default_factory=dict)
 
     def __post_init__(self):
         super().__post_init__()
@@ -289,31 +291,41 @@ class EdgeFlowState(OptimState):
         if not self.eigvecs:
             g = torch.Generator().manual_seed(0)
             noise = [
-                {name: torch.randn(p.shape, generator=g, dtype=torch.float32).to(p.device, p.dtype) for name, p in self.params.items()}
+                {
+                    name: torch.randn(p.shape, generator=g, dtype=torch.float32).to(p.device, p.dtype)
+                    for name, p in self.params.items()
+                }
                 for _ in range(self.N_EIGS)
             ]
-            self.eigvecs = self._stacked(self._orthonormalize(noise)[0])
+            self.eigvecs = self._stacked(self._gram_schmidt(noise)[0])
         if not self.sigma:
-            self.sigma = {"sigma": torch.full((self.N_EIGS,), self.MIN_EPS, dtype=first.dtype, device=first.device)}
+            self.sigma = {"sigma": self.MIN_EPS * torch.eye(self.N_EIGS, dtype=first.dtype, device=first.device)}
         if not self.stats:
             nan = torch.tensor(float("nan"), dtype=first.dtype, device=first.device)
-            self.stats = {f"sharpness/{i + 1}": nan for i in range(self.N_EIGS)} | {
-                f"sigma/{i + 1}": sigma.detach() for i, sigma in enumerate(self.sigma["sigma"].unbind())
-            }
+            ids = range(1, self.N_EIGS + 1)
+            self.stats = (
+                {f"sharpness/{i}": nan for i in ids}
+                | {f"eig_residual/{i}": nan for i in ids}
+                | {f"sigma/{i}": torch.full_like(nan, self.MIN_EPS) for i in ids}
+                | {"sigma_correlation": torch.zeros_like(nan)}
+            )
 
     @staticmethod
-    def _orthonormalize(vectors: Sequence[dict[str, Tensor]]) -> tuple[list[dict[str, Tensor]], Tensor]:
-        """Gram-Schmidt -> (orthonormal vectors, the norm [k] of each)
-        The norm is without its components along the previous ones"""
+    def _gram_schmidt(vectors: Sequence[dict[str, Tensor]]) -> tuple[list[dict[str, Tensor]], Tensor]:
+        """-> (orthonormal vectors, [k, k] lower triangular coefficients of `vectors` on them)"""
         orthonormal: list[dict[str, Tensor]] = []
-        norms = []
+        coefficients: list[Tensor] = []
         for vector in vectors:
+            row = []
             for previous in orthonormal:
-                overlap = torch.stack([(u * v).sum() for u, v in dict_zip(previous, vector).values()]).sum()
+                overlap = sum((u * v).sum() for u, v in dict_zip(previous, vector).values())
                 vector = {name: v - overlap * u for name, (u, v) in dict_zip(previous, vector).items()}
-            norms.append(torch.stack([v.pow(2).sum() for v in vector.values()]).sum().sqrt())
-            orthonormal.append({name: v / norms[-1] for name, v in vector.items()})
-        return orthonormal, torch.stack(norms)
+                row.append(overlap)
+            norm = sum(v.pow(2).sum() for v in vector.values()).sqrt()
+            orthonormal.append({name: v / norm for name, v in vector.items()})
+            row += [norm] + [torch.zeros_like(norm)] * (len(vectors) - len(row) - 1)
+            coefficients.append(torch.stack(row))
+        return orthonormal, torch.stack(coefficients)
 
     @staticmethod
     def _stacked(vectors: Sequence[dict[str, Tensor]]) -> dict[str, Tensor]:
@@ -321,56 +333,80 @@ class EdgeFlowState(OptimState):
         return {name: torch.stack([vector[name] for vector in vectors]) for name in vectors[0]}
 
     def _avg_step(
-        self, forward_fn: Forward, i: int, create_graph: bool = False
+        self, forward_fn: Forward, vector: dict[str, Tensor], create_graph: bool = False
     ) -> tuple[dict[str, Tensor], dict[str, Tensor], Tensor, Tensor]:
-        """The two points along eigvec i: 1/2 * (L(p + eps_i * v_i) + L(p - eps_i * v_i))"""
+        """The two points along `vector`: (L(p + sqrt(k) * v) + L(p - sqrt(k) * v)) / (2 * k)"""
         n_eigs = self.N_EIGS
-        offset = n_eigs**0.5 * self.sigma["sigma"][i]
         left, right = (
-            {name: p + sign * offset * v[i]
-            for name, (p, v) in dict_zip(self.params, self.eigvecs).items()}
+            {name: p + sign * n_eigs**0.5 * v for name, (p, v) in dict_zip(self.params, vector).items()}
             for sign in (1, -1)
         )
         (left_loss, left_out), (right_loss, right_out) = forward_fn(left), forward_fn(right)
         left_grads, right_grads = (
-            torch.autograd.grad(point_loss.sum(), self.params, create_graph=create_graph)
+            torch.autograd.grad(point_loss, self.params, create_graph=create_graph)
             for point_loss in (left_loss, right_loss)
         )
         grads = {
             name: (lg + rg) / (2 * n_eigs)
             for name, (lg, rg) in dict_zip(left_grads, right_grads).items()
         }
-        H_eigvec = {
-            name: (lg - rg) / (2 * offset)
-            for name, (lg, rg) in dict_zip(left_grads, right_grads).items()
+        H_vector = {
+            name: (lg - rg) / (2 * n_eigs**0.5) + self.wd * v
+            for name, (lg, rg, v) in dict_zip(left_grads, right_grads, vector).items()
         }
         loss = (left_loss + right_loss) / (2 * n_eigs)
         out = (left_out + right_out) / (2 * n_eigs)
-        return grads, H_eigvec, loss, out
+        return grads, H_vector, loss, out
+
+    @torch.no_grad()
+    def _stats(self, coefficients: Tensor, H_coefficients: Tensor, covariance: Tensor) -> dict[str, Tensor]:
+        """- sharpness/i: |H u_i| of eigvec u_i
+        - eig_residual/i: sin of the angle between u_i and H u_i
+        - sigma/i: oscillation std along u_i; sigma_correlation: the largest |correlation| between two of them
+        `(H_)coefficients`: [k, k] of the vectors and H @ vectors on the new eigvecs; `covariance`: the new one"""
+        sigma = self.sigma["sigma"]
+        eigvecs = torch.linalg.solve_triangular(sigma, coefficients, upper=True)  # U on the new eigvecs
+        H_eigvecs = torch.linalg.solve_triangular(sigma, H_coefficients, upper=True)  # H U
+        sharpness = H_eigvecs.norm(dim=1)
+        cosine = (eigvecs * H_eigvecs).sum(1) / sharpness
+        residual = (1 - cosine.pow(2)).clamp_min(0).sqrt()
+        std = covariance.diagonal().sqrt()
+        correlation = (covariance / torch.outer(std, std)).fill_diagonal_(0).abs().amax()
+        per_eig = {"sharpness": sharpness, "eig_residual": residual, "sigma": std}
+        stats = {f"{name}/{i + 1}": s for name, values in per_eig.items() for i, s in enumerate(values.unbind())}
+        return stats | {"sigma_correlation": correlation}
 
     def step(self, t: int, forward_fn: Forward, create_graph: bool = False) -> tuple[Self, *StepOutput]:
-        """The loss, outputs and grads are averaged over the points `params +- sqrt(N_EIGS) * sigma_i * eigvec_i`"""
-        n_eigs = self.N_EIGS
+        """The loss is averaged over `p + d^T eigvecs` where `E[d] = 0` and `E[dd^T] = sigma^T sigma`"""
+        sigma = self.sigma["sigma"]
+        lr, rho = self.lr(t), self.lr(t) / self.SUBSTEPS  # Edge-Flow step size
         loss: Tensor | float = 0.0
         out: Tensor | float = 0.0
         grads = {name: torch.zeros_like(p) for name, p in self.params.items()}
-        H_eigvecs: list[dict[str, Tensor]] = []  # H eigvec_i by a finite difference of the grads
-        for i in range(n_eigs):
-            grads_i, eigvec_i, loss_i, out_i = self._avg_step(forward_fn, i, create_graph=create_graph)
+        vectors: list[dict[str, Tensor]] = []  # oscillation directions
+        H_vectors: list[dict[str, Tensor]] = []  # H @ vectors
+        for i in range(self.N_EIGS):
+            vector_i = {name: torch.tensordot(sigma[i], u, 1) for name, u in self.eigvecs.items()}
+            grads_i, H_vector_i, loss_i, out_i = self._avg_step(forward_fn, vector_i, create_graph)
             grads = {k: g + gi for k, (g, gi) in dict_zip(grads, grads_i).items()}
-            H_eigvecs.append(eigvec_i)
             loss = loss + loss_i
             out = out + out_i
+            vectors.append(vector_i)
+            H_vectors.append(H_vector_i)
 
-        rho = self.lr(t) / self.SUBSTEPS  # Edge-Flow step size
         params = {name: p - rho * (g + self.wd * p) for name, (p, g) in dict_zip(self.params, grads).items()}
-        eigvecs, sharpness = self._orthonormalize(H_eigvecs)  # sharpness_i = |H eigvec_i|
-        sigma = (self.sigma["sigma"] * (1 + rho * (sharpness - 2 / self.lr(t)))).clamp_min(self.MIN_EPS)
+        _eigvecs, H_coefficients = self._gram_schmidt(H_vectors)  # H @ vectors = H_coefficients @ eigvecs
+        eigvecs = self._stacked(_eigvecs)
+        coefficients = sum(
+            v.flatten(1) @ u.flatten(1).T for v, u in dict_zip(self._stacked(vectors), eigvecs).values()
+        )
+        # v <- v + rho * (H v - 2 / lr * v) projected to the new basis
+        sigma = (1 - 2 * rho / lr) * coefficients + rho * H_coefficients
+        covariance = sigma.T @ sigma + torch.diag(sigma.new_full((self.N_EIGS,), self.MIN_EPS**2))
+        sigma = torch.linalg.cholesky_ex(covariance).L.T
 
-        stats = {f"sharpness/{i + 1}": s for i, s in enumerate(sharpness.detach().unbind())} | {
-            f"sigma/{i + 1}": s for i, s in enumerate(sigma.detach().unbind())
-        }
-        new_state = replace(self, params=params, eigvecs=self._stacked(eigvecs), sigma={"sigma": sigma}, stats=stats)
+        stats = self._stats(coefficients.detach(), H_coefficients.detach(), covariance.detach())
+        new_state = replace(self, params=params, eigvecs=eigvecs, sigma={"sigma": sigma}, stats=stats)
         return new_state, grads, loss, out
 
     def precond(self, t: int) -> Mapping[str, Tensor | float]:
