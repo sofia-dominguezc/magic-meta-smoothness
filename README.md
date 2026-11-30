@@ -93,7 +93,7 @@ vector-Jacobian product for MAGIC:
 | [src/second_order.py](src/second_order.py) | optimizers that use Hessians: `SharpnessState`, `NewtonState`, `CentralFlowState` |
 | [src/lobpcg.py](src/lobpcg.py), [src/minres.py](src/minres.py), [src/sdcp.py](src/sdcp.py) | eigensolver, linear solver, and the small dense complementarity solver (with its implicit derivative) |
 | [src/models.py](src/models.py), [src/data.py](src/data.py) | μP models (MLP, CNN/ResNet, ViT); datasets (MNIST, CIFAR-10, a synthetic majority task), subsets and loaders |
-| [experiments/](experiments/) | scripts that run on experiment directories: `evaluate`, `sweep`, `tune_lr`, `flows_vs_gd`, `drift`, `eig_tol`, `replot`, … |
+| [experiments/](experiments/) | scripts that run on experiment directories: `evaluate`, `taylor`, `sweep`, `tune_lr`, `flows_vs_gd`, `drift`, `eig_tol`, `replot`, … |
 
 ## Tests
 

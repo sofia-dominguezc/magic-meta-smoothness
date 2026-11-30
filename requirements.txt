@@ -5,3 +5,4 @@ click>=8.5
 matplotlib>=3.11
 tqdm>=4.70
 pytest>=9.1
+polytensors @ git+https://github.com/samuel-gunn/poly-tensors  # experiments/taylor.py only
