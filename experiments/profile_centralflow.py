@@ -12,10 +12,8 @@ with its tables (TAG.md) and plots (TAG_unit.png, TAG_steps.png); TAG defaults t
   compiled step includes the compilation)
 
   python -m experiments.profile_centralflow DIR [--tag TAG] [--section unit|lobpcg|steps|all] [--n-train 1024] [--ks 1,2,4,8] [--steps 1]
-                                            [--device cuda] [--devices cuda:0] [--no-compile]
+                                            [--device cuda] [--no-compile]
   python -m experiments.profile_centralflow DIR --tag TAG --report OLD.json     # only the tables and plots of an existing OLD.json
---devices: helper devices (the pairs and LOBPCG's HVP chunks are dealt among them and the state's own); the same device
-repeated measures the per-pair path on one GPU (the loss graphs' memory is then repeated).
 """
 
 import gc
@@ -38,7 +36,7 @@ from src.lobpcg import hessian_eigs
 from src.objective import hvp_from_forward, hvp_from_grads
 from src.magic import Magic
 from src.optimizers import LRSchedule
-from src.second_order import COMPILED, CentralFlowState, Loss, LossGraph, curvature_grad, curvature_grad_vjp
+from src.second_order import COMPILED, CentralFlowState, Loss, LossGraph, chunked_hvp, curvature_grad, curvature_grad_vjp
 
 GB = 2**30
 
@@ -185,10 +183,9 @@ def unit_costs(magic: Magic, X: Tensor, Y: Tensor, params: dict[str, Tensor], me
 def lobpcg_costs(forward_fn, params: dict[str, Tensor], graph_hvp, attempt, compile: bool):
     """LOBPCG from random vectors (4 and 9 tracked) with each HVP: torch.func eager / compiled in chunks of 3 vectors as the step,
     and the stateful `graph_hvp` on all the vectors at once; rows "LOBPCG, cold start" with `hvp` and `iters`"""
-    device = next(iter(params.values())).device
-    variants = [("func", partial(CentralFlowState._chunked_hvp, [(device, hvp_from_forward(forward_fn, params, False))]))]
+    variants = [("func", chunked_hvp(hvp_from_forward(forward_fn, params, False)))]
     if compile:
-        variants.append(("func, compiled", partial(CentralFlowState._chunked_hvp, [(device, hvp_from_forward(forward_fn, params, True))])))
+        variants.append(("func, compiled", chunked_hvp(hvp_from_forward(forward_fn, params, True))))
     variants.append(("graph", graph_hvp))
     for tracked in (4, 9):
         for hvp, hvp_fn in variants:
@@ -236,8 +233,8 @@ class Phases:
         return {name: t - prev for (_, prev), (name, t) in zip(self.marks, self.marks[1:])}
 
     def patch(self, monkeypatch: dict):
-        """Mark the end of `_top_eigs` (lobpcg), `_pair_fns` (loss graphs), the curvatures of the step, `_flow_update`, the
-        vjp's `_losses` (the backward to the curvatures before it) and `minres` (its start too: the pairs' adjoint before it)"""
+        """Mark the end of `_top_eigs` (lobpcg), `_pair_fn` (loss graphs), the curvatures of the step, `_flow_update`, the
+        vjp's `_loss` (the backward to the curvatures before it) and `minres` (its start too: the pairs' adjoint before it)"""
         def after(name: str, fn, first_only: bool = False):
             def wrapper(*args, **kwargs):
                 result = fn(*args, **kwargs)
@@ -254,14 +251,14 @@ class Phases:
                 return result
             return wrapper
 
-        originals = {name: getattr(CentralFlowState, name) for name in ("_top_eigs", "_pair_fns", "_pair_curvatures", "_flow_update", "_losses")}
+        originals = {name: getattr(CentralFlowState, name) for name in ("_top_eigs", "_pair_fn", "_pair_curvatures", "_flow_update", "_loss")}
         monkeypatch["CentralFlowState"] = originals
         monkeypatch["minres"] = second_order.minres
         CentralFlowState._top_eigs = after("lobpcg", originals["_top_eigs"])
-        CentralFlowState._pair_fns = after("loss graphs", originals["_pair_fns"])
+        CentralFlowState._pair_fn = after("loss graphs", originals["_pair_fn"])
         CentralFlowState._pair_curvatures = after("curvatures", originals["_pair_curvatures"])
         CentralFlowState._flow_update = after("flow update", originals["_flow_update"])
-        CentralFlowState._losses = after("to the curvatures", originals["_losses"], first_only=True)
+        CentralFlowState._loss = after("to the curvatures", originals["_loss"], first_only=True)
         second_order.minres = before_and_after("minres", second_order.minres)
 
     @staticmethod
@@ -273,14 +270,13 @@ class Phases:
 
 
 def step_costs(magic: Magic, X: Tensor, Y: Tensor, params: dict[str, Tensor], meter: Meter, k: int, n_steps: int,
-               helpers: tuple[str, ...], compile: bool, rows: list[dict]):
+               compile: bool, rows: list[dict]):
     """`n_steps` steps from `params` with the lr of exactly `k` critical eigenvalues and the vjp of the last one, by phase, eager
     and (`compile`) with the compiled HVPs, into `rows`"""
-    device = X.device
     forward_fn = partial(magic.objective.forward, X=X, Y=Y)
     phases = Phases(meter.cuda)
     with torch.no_grad():
-        eigvals, eigvecs, _ = hessian_eigs(partial(CentralFlowState._chunked_hvp, [(device, hvp_from_forward(forward_fn, params))]),
+        eigvals, eigvecs, _ = hessian_eigs(chunked_hvp(hvp_from_forward(forward_fn, params)),
                                            random_vectors(params, max(k + 1, 4), seed=1), rtol=CentralFlowState.EIG_RTOL)
     lr = CentralFlowState.THRESHOLD / (eigvals[k - 1] * eigvals[k]).sqrt().item()  # exactly k eigenvalues above THRESHOLD / lr
     click.echo(f"  top eigenvalues {[f'{v:.3g}' for v in eigvals.tolist()]}: lr {lr:.3g}")
@@ -307,7 +303,7 @@ def step_costs(magic: Magic, X: Tensor, Y: Tensor, params: dict[str, Tensor], me
         for compiled in (False, True) if compile else (False,):
             click.echo(f"  --- compile {compiled}")
             state = CentralFlowState(params={name: p.clone() for name, p in params.items()}, lr=LRSchedule(lr), eigvecs=eigvecs,
-                                     compile=compiled, devices=helpers)
+                                     compile=compiled)
             previous = state
             for t in range(n_steps):
                 def step():
@@ -461,8 +457,7 @@ def plot_steps(rows: list[dict], title: str, path: Path):
 def write_report(results: dict, out_dir: Path, tag: str):
     """TAG.md, TAG_unit.png and TAG_steps.png of `results` in `out_dir`"""
     rows = results["rows"]
-    title = (f"{results['gpu']}: {results['model']} width {results['width']} ({results['n_params'] / 1000:.1f}k params), batch {results['B']}"
-             + (f", helpers {list(results['devices'])}" if results["devices"] else ""))
+    title = f"{results['gpu']}: {results['model']} width {results['width']} ({results['n_params'] / 1000:.1f}k params), batch {results['B']}"
     text = f"# Central flow profile `{tag}`\n\n{title}\n\n"
     errors = [row for row in rows if "error" in row]
     if errors:
@@ -486,9 +481,8 @@ def write_report(results: dict, out_dir: Path, tag: str):
 @click.option("--ks", default="1,2,4,8", show_default=True, help="critical eigenvalues of the steps section (comma-separated)")
 @click.option("--steps", type=int, default=1, show_default=True, help="consecutive steps per k")
 @click.option("--device", type=str, default="cuda", show_default=True)
-@click.option("--devices", type=str, default="", help="comma-separated helper devices (default: none)")
 @click.option("--compile/--no-compile", default=True, help="also the compiled HVPs of LOBPCG (needs a C++ compiler: not on the login node)")
-def profile(exp_dir: Path, tag: str | None, report: Path | None, section: str, n_train: int | None, ks: str, steps: int, device: str, devices: str, compile: bool):
+def profile(exp_dir: Path, tag: str | None, report: Path | None, section: str, n_train: int | None, ks: str, steps: int, device: str, compile: bool):
     out_dir = exp_dir / "profile"
     out_dir.mkdir(parents=True, exist_ok=True)
     if report is not None:
@@ -503,16 +497,14 @@ def profile(exp_dir: Path, tag: str | None, report: Path | None, section: str, n
     n = len(exp.train_ds) if n_train is None else n_train
     X, Y = (t.to(device) for t in exp.train_ds.examples(torch.arange(n)))
     params = {name: p.detach().clone() for name, p in exp.init_state.params.items()}
-    helpers = tuple(d for d in devices.split(",") if d)
     meter = Meter(device)
     results = {"gpu": torch.cuda.get_device_name() if meter.cuda else "cpu", "model": exp.cfg.model, "width": exp.cfg.width,
-               "n_params": sum(p.numel() for p in params.values()), "B": n, "devices": helpers, "rows": []}
+               "n_params": sum(p.numel() for p in params.values()), "B": n, "rows": []}
     if tag is None:
         gpu = re.search(r"(a100|h100|l4|t4|v100)", results["gpu"].lower())
         tag = (gpu.group(1) if gpu else re.sub(r"[^a-z0-9]+", "_", results["gpu"].lower()).strip("_")) + ("" if compile else "_eager")
     out = out_dir / f"{tag}.json"
-    click.echo(f"{exp.cfg.model} width {exp.cfg.width}: {results['n_params'] / 1000:.1f}k params, batch of {n} on {device}"
-               + (f", helper devices {helpers}" if helpers else ""))
+    click.echo(f"{exp.cfg.model} width {exp.cfg.width}: {results['n_params'] / 1000:.1f}k params, batch of {n} on {device}")
     k_list = [int(k) for k in ks.split(",")]
 
     def run(name: str, fn, **key):
@@ -536,7 +528,7 @@ def profile(exp_dir: Path, tag: str | None, report: Path | None, section: str, n
         run("unit", lambda rows: lobpcg_only(exp.magic, X, Y, params, meter, compile, rows))
     if section in ("steps", "all"):
         for k in k_list:
-            run("steps", lambda rows: step_costs(exp.magic, X, Y, params, meter, k, steps, helpers, compile, rows), k=k)
+            run("steps", lambda rows: step_costs(exp.magic, X, Y, params, meter, k, steps, compile, rows), k=k)
 
 
 if __name__ == "__main__":

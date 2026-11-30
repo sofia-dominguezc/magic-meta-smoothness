@@ -8,7 +8,7 @@ from typing import Callable, ClassVar, Iterator, Iterable, Mapping, Self, Sequen
 import torch
 from torch import Tensor
 
-Forward = Callable[[dict[str, Tensor]], tuple[Tensor, Tensor]]  # params -> (batch loss [(R,)], outputs [(R,) B, C])
+Forward = Callable[[dict[str, Tensor]], tuple[Tensor, Tensor]]  # params -> (batch loss, outputs [B, C])
 StepOutput = tuple[dict[str, Tensor], Tensor, Tensor]  # (grads, loss, outputs)
 
 
@@ -16,6 +16,12 @@ def dict_zip[T](*dicts: Mapping[str, T]) -> dict[str, tuple[T, ...]]:
     """e.g. {"a": 1, "b": 2}, {"a": 3, "b": 4} -> {"a": (1, 3), "b": (2, 4)}"""
     assert all(set(dicts[0]) == set(d) for d in dicts)
     return {key: tuple(d[key] for d in dicts) for key in dicts[0]}
+
+
+def grad_per_fn(outputs: Sequence[Tensor], inputs: Sequence[Tensor], cotangents: Iterable[Tensor], **kwargs) -> list[Tensor]:
+    """`torch.autograd.grad` of cotangents [#fns, *shape], one fn at a time: gradients [#fns, *shape]"""
+    grads = [torch.autograd.grad(outputs, inputs, d_fn, retain_graph=True, **kwargs) for d_fn in zip(*cotangents)]
+    return [torch.stack(d_input) for d_input in zip(*grads)]
 
 
 @dataclass(frozen=True)
@@ -83,16 +89,15 @@ class OptimState:
         return replace(self, **new_state)
 
     def cotangent(self, d_params: dict[str, Tensor]) -> Self:
-        """A (batched) OptimState with `d_params` in the `params` field and zero elsewhere"""
+        """An OptimState [#fns, ...] with `d_params` in the `params` field and zero elsewhere"""
         n_fns = len(next(iter(d_params.values())))
         zero_state = self.apply(lambda t: t.new_zeros(n_fns, *t.shape))
         return replace(zero_state, params=d_params)
 
     def step(self, t: int, forward_fn: Forward, create_graph: bool = False) -> tuple[Self, *StepOutput]:
-        """Step `t` on the loss of `forward_fn` (one loss per model if the state is batched).
-        `create_graph`: make the step differentiable"""
-        loss, out = forward_fn(self.params)  # () or (#models,)
-        grads = torch.autograd.grad(loss.sum(), self.params, create_graph=create_graph)
+        """Step `t` on the loss of `forward_fn`. `create_graph`: make the step differentiable"""
+        loss, out = forward_fn(self.params)
+        grads = torch.autograd.grad(loss, self.params, create_graph=create_graph)
         return self._update(t, grads), grads, loss, out
 
     def _update(self, t: int, grads: dict[str, Tensor]) -> Self:
@@ -103,10 +108,10 @@ class OptimState:
         self, t: int, forward_fn: Forward, inputs: Sequence[Tensor],
         cotangents: "OptimState", next_state: "OptimState | None" = None,
     ) -> Sequence[Tensor]:
-        """Backward of `step`: d(next_state)/d(inputs) at `cotangents` (batched)
+        """Backward of `step`: d(next_state)/d(inputs) at `cotangents` [#fns, ...]
         `next_state` = what `step` returned (detached), if known"""
         stepped = self.step(t, forward_fn, create_graph=True)[0]
-        return torch.autograd.grad(list(stepped), inputs, list(cotangents), is_grads_batched=True)
+        return grad_per_fn(list(stepped), inputs, cotangents)
 
     def precond(self, t: int) -> Mapping[str, Tensor | float]:
         """Per-element step size P. The update is P * grad"""
@@ -137,30 +142,24 @@ class NoisySGDState(SGDState):
     """SGD with the gradient at `params + EPS * N(0, 1)`"""
 
     EPS: float = 0.01  # noise level
-    shapes: dict[str, tuple[int, ...]] = field(default_factory=dict)  # of one model's params (for the noise)
-
-    def __post_init__(self):
-        super().__post_init__()
-        if not self.shapes:
-            self.shapes = {k: tuple(p.shape) for k, p in self.params.items()}
 
     def step(self, t: int, forward_fn: Forward, create_graph: bool = False) -> tuple[Self, *StepOutput]:
-        """Step `t` on the loss of `forward_fn` (one loss per model if the state is batched)"""
         device = next(iter(self.params.values())).device
         gen = torch.Generator(device).manual_seed(t)
         params = {
-            k: p + self.EPS * torch.randn(self.shapes[k], generator=gen, device=device, dtype=p.dtype)
+            k: p + self.EPS * torch.randn(p.shape, generator=gen, device=device, dtype=p.dtype)
             for k, p in self.params.items()
         }
-        loss, out = forward_fn(params)  # () or (#models,)
-        grads = torch.autograd.grad(loss.sum(), params, create_graph=create_graph)
+        loss, out = forward_fn(params)
+        grads = torch.autograd.grad(loss, params, create_graph=create_graph)
         return self._update(t, grads), grads, loss, out
 
 
 @dataclass(kw_only=True)
 class SGDMomentumState(SGDState):
+    MOMENTUM: ClassVar[float] = 0.9
+
     groups = ("params", "buffer")
-    momentum: float = 0.9
     buffer: dict[str, Tensor] = field(default_factory=dict)  # None -> zeros
 
     def __post_init__(self):
@@ -170,7 +169,7 @@ class SGDMomentumState(SGDState):
 
     def _update(self, t: int, grads: dict[str, Tensor]) -> Self:
         buffer = {
-            k: self.momentum * buf + g + self.wd * p
+            k: self.MOMENTUM * buf + g + self.wd * p
             for k, (p, buf, g) in dict_zip(self.params, self.buffer, grads).items()
         }
         params = {
@@ -180,16 +179,17 @@ class SGDMomentumState(SGDState):
 
     @property
     def stability_threshold(self) -> float:
-        return 2 * (1 + self.momentum)
+        return 2 * (1 + self.MOMENTUM)
 
 
 @dataclass(kw_only=True)
 class AdamState(OptimState):
     """Adam as in torch.optim.Adam (L2 weight decay), with the μP learning rates `lrs`."""
 
+    BETAS: ClassVar[tuple[float, float]] = (0.9, 0.95)
+
     groups = ("params", "first_moment", "second_moment")
     lr_mults: dict[str, float] = field(default_factory=dict)  # per-tensor lr multipliers (μP: 1/sqrt(numel))
-    betas: tuple[float, float] = (0.9, 0.999)
     eps: float = 1e-8
     first_moment: dict[str, Tensor] = field(default_factory=dict)  # None -> zeros
     second_moment: dict[str, Tensor] = field(default_factory=dict)
@@ -205,7 +205,7 @@ class AdamState(OptimState):
 
     def _step_sizes(self, second_moment: dict[str, Tensor], t: int) -> dict[str, Tensor]:
         """Per-element step size of step t The (t + 1)-th, for the bias correction"""
-        beta1, beta2, n_steps, lr = *self.betas, t + 1, self.lr(t)
+        beta1, beta2, n_steps, lr = *self.BETAS, t + 1, self.lr(t)
         bias_corrected = {k: v / (1 - beta2**n_steps) for k, v in second_moment.items()}
         return {
             k: lr * self.lr_mults[k] / (1 - beta1**n_steps) / (v**0.5 + self.eps)
@@ -213,7 +213,7 @@ class AdamState(OptimState):
         }
 
     def _update(self, t: int, grads: dict[str, Tensor]) -> Self:
-        beta1, beta2 = self.betas
+        beta1, beta2 = self.BETAS
         reg_grads = {
             k: g + self.wd * p for k, (g, p) in dict_zip(grads, self.params).items()
         }
@@ -238,7 +238,7 @@ class AdamState(OptimState):
     @property
     def stability_threshold(self) -> float:
         """Cohen et al. 2022, "Adaptive gradient methods at the edge of stability" """
-        return 2 * (1 + self.betas[0]) / (1 - self.betas[0])
+        return 2 * (1 + self.BETAS[0]) / (1 - self.BETAS[0])
 
 
 @dataclass(kw_only=True)
@@ -250,11 +250,11 @@ class HeunState(OptimState):
     def step(self, t: int, forward_fn: Forward, create_graph: bool = False) -> tuple[Self, *StepOutput]:
         """The grads, loss and outputs are at `params` (the first stage)"""
         loss, out = forward_fn(self.params)
-        grads = torch.autograd.grad(loss.sum(), self.params, create_graph=create_graph)
+        grads = torch.autograd.grad(loss, self.params, create_graph=create_graph)
 
         trial_params = {k: p - self.lr(t) * (g + self.wd * p) for k, (p, g) in dict_zip(self.params, grads).items()}
         trial_loss = forward_fn(trial_params)[0]
-        trial_grads = torch.autograd.grad(trial_loss.sum(), trial_params, create_graph=create_graph)
+        trial_grads = torch.autograd.grad(trial_loss, trial_params, create_graph=create_graph)
 
         params = {
             k: p - self.lr(t) * 0.5 * ((1 + self.eps) * (g + self.wd * p) + (1 - self.eps) * (trial_g + self.wd * trial_p))

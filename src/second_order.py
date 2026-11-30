@@ -11,31 +11,23 @@ from torch.func import grad, grad_and_value, jvp
 from src.sdcp import minres
 from src.lobpcg import flatten, hessian_eigs, unflatten
 from src.objective import HVP, hvp_from_forward, hvp_from_grads
-from src.optimizers import Forward, OptimState, StepOutput, dict_zip
+from src.optimizers import Forward, OptimState, StepOutput, dict_zip, grad_per_fn
 from src.sdcp import sdcp
 
 
 class LossGraph(NamedTuple):
-    """The gradients' graph of a step's loss on one device"""
+    """The gradients' graph of a step's loss"""
 
     params: dict[str, Tensor]
     hvp_fn: HVP
 
-    @property
-    def device(self) -> torch.device:
-        return next(iter(self.params.values())).device
-
 
 class Loss(NamedTuple):
-    """A step's loss `forward_fn(params, **inputs)[0]` on one device (detached tensors)"""
+    """A step's loss `forward_fn(params, **inputs)[0]` (detached tensors)"""
 
     forward_fn: Callable
     params: dict[str, Tensor]
     inputs: dict[str, Tensor]
-
-    @property
-    def device(self) -> torch.device:
-        return next(iter(self.params.values())).device
 
 
 def curvature(forward_fn: Callable, params: dict[str, Tensor], inputs: dict[str, Tensor], u: dict[str, Tensor], v: dict[str, Tensor]) -> Tensor:
@@ -61,9 +53,21 @@ def curvature_grad_vjp(
     return grad(cotangent_product, argnums=(0, 1, 2, 3))(params, inputs, u, v)
 
 
-def standard(tensor: Tensor, device: torch.device | str | None = None) -> Tensor:
-    """A copy on `device` that is no view and has the default strides (torch.compile recompiles for other strides, of the view's base too)"""
-    return tensor.to(device).clone(memory_format=torch.contiguous_format)
+def standard(tensor: Tensor) -> Tensor:
+    """A copy that is no view and has the default strides (torch.compile recompiles for other strides, of the view's base too)"""
+    return tensor.clone(memory_format=torch.contiguous_format)
+
+
+def chunked_hvp(hvp_fn: HVP) -> HVP:
+    """`hvp_fn` on V [m, ...] in calls of 3 vectors (the last one of the rest: 1 or 2)"""
+    def chunked(V: dict[str, Tensor], create_graph: bool = False) -> dict[str, Tensor]:
+        chunks = [
+            hvp_fn({k: standard(v) for k, v in zip(V, chunk)}, create_graph)
+            for chunk in zip(*(v.split(3) for v in V.values()))
+        ]
+        return {k: torch.cat([chunk[k] for chunk in chunks]) for k in V}
+
+    return chunked
 
 
 COMPILED = {fn: torch.compile(fn) for fn in (curvature_grad, curvature_grad_vjp)}  # (module-level: one cache for every step)
@@ -107,7 +111,7 @@ class SharpnessState(SecondOrderState):
         if not self.stats:
             p = next(iter(self.params.values()))
             nan = torch.tensor(float("nan"), dtype=p.dtype, device=p.device)
-            self.stats = {"sharpness": nan, "eig_iters": torch.zeros_like(nan)}
+            self.stats = {"eig/1": nan, "eig_iters": torch.zeros_like(nan)}
 
     def _update(self, t: int, grads: dict[str, Tensor], create_graph: bool = False) -> Self:
         if t % self.N_ITERS == 0:
@@ -121,7 +125,7 @@ class SharpnessState(SecondOrderState):
                 ).sum()
         else:
             sharpness, eig_iters, eigvec = (
-                self.stats["sharpness"], self.stats["eig_iters"], self.eigvec
+                self.stats["eig/1"], self.stats["eig_iters"], self.eigvec
             )
         step_size = self.lr(t) * 2 / sharpness
         params = {
@@ -129,14 +133,14 @@ class SharpnessState(SecondOrderState):
             for k, (p, g) in dict_zip(self.params, grads).items()
         }
         stats = {
-            "sharpness": sharpness.detach(),
+            "eig/1": sharpness.detach(),
             "eig_iters": torch.full_like(sharpness.detach(), eig_iters),
         }
         return replace(self, params=params, eigvec=eigvec, stats=stats)
 
     def precond(self, t: int) -> Mapping[str, Tensor | float]:
         """The step size with the last step's sharpness (0 before the first step)"""
-        return {k: self.lr(t) * 2 / self.stats["sharpness"] for k in self.params}
+        return {k: self.lr(t) * 2 / self.stats["eig/1"] for k in self.params}
 
 
 @dataclass(kw_only=True)
@@ -158,7 +162,6 @@ class CentralFlowState(SecondOrderState):
     curvatures: dict[str, Tensor] = field(default_factory=dict)  # {"curvatures": [k, k]} u_i^T H u_j
     curvature_grads: dict[str, Tensor] = field(default_factory=dict)  # {name: [k, k, *shape]}
     compile: bool = False  # torch.compile the torch.func derivatives (HVPs, third and fourth)
-    devices: tuple[str, ...] = ()  # helper devices for LOBPCG's HVPs and pairs of critical eigenvectors
 
     def __post_init__(self):
         super().__post_init__()
@@ -168,10 +171,6 @@ class CentralFlowState(SecondOrderState):
                 k: torch.randn(2, *p.shape, generator=g, dtype=torch.float32).to(p.device, p.dtype)
                 for k, p in self.params.items()
             }
-        if self.compile:  # the HVPs are compiled once per device and number of vectors (1, 2, 3)
-            torch._dynamo.config.recompile_limit = max(
-                torch._dynamo.config.recompile_limit, 3 * (1 + len(self.devices))
-            )
 
     @property
     def n_critical(self) -> int:
@@ -195,92 +194,33 @@ class CentralFlowState(SecondOrderState):
             for k, v in eigvecs.items()
         }
 
-    # Helper devices: the HVPs (`_chunked_hvp`) and the pairs of critical eigenvectors are dealt among the loss's copies on them.
+    def _hvp_fn(self, forward_fn: Forward) -> HVP:
+        """V [m, ...] -> H V by torch.func (no graph)"""
+        return chunked_hvp(hvp_from_forward(forward_fn, self.params, self.compile))
 
-    @staticmethod
-    def _dealt(n_items: int, n_devices: int) -> list[tuple[int, list[int]]]:
-        """(device, its items) round-robin, this device (0) last
-        so that nothing is moved to a helper once it is busy"""
-        return [(d, list(range(d, n_items, n_devices))) for d in reversed(range(n_devices))]
-
-    def _on_device(
-        self, forward_fn: Forward, device: str, inputs: Sequence[Tensor] = ()
-    ) -> tuple[Forward, dict[str, Tensor], list[Tensor]]:
-        """`forward_fn`, the params and `inputs` copied to `device`"""
-        assert isinstance(forward_fn, partial), "helper devices need to move the batch"
-        copies = {id(x): x.detach().to(device).requires_grad_() for x in (*self.params.values(), *inputs)}
-        move = lambda x: copies.get(id(x), x.detach().to(device)) if isinstance(x, Tensor) else x
-        params = {k: move(p) for k, p in self.params.items()}
-        device_forward = partial(
-            forward_fn.func,
-            *map(move, forward_fn.args),
-            **{k: move(x) for k, x in forward_fn.keywords.items()},
-        )
-        return device_forward, params, [copies[id(x)] for x in inputs]
-
-    def _hvp_fns(self, forward_fn: Forward) -> list[tuple[torch.device | str, HVP]]:
-        """H V by torch.func (no graph) on this device, then on each helper device"""
-        hvp_fns = [
-            (next(iter(self.params.values())).device,
-            hvp_from_forward(forward_fn, self.params, self.compile)),
-        ]
-        for device in self.devices:
-            device_forward, params, _ = self._on_device(forward_fn, device)
-            hvp_fns.append((device, hvp_from_forward(device_forward, params, self.compile)))
-        return hvp_fns
-
-    def _loss_graphs(self, forward_fn: Forward, grads: dict[str, Tensor]) -> list[LossGraph]:
-        """The graph of `grads` (for HVPs with a graph), then its copy on each helper device"""
-        graphs = [LossGraph(self.params, hvp_from_grads(grads, self.params))]
-        for device in self.devices:
-            device_forward, params, _ = self._on_device(forward_fn, device)
-            device_grads = torch.autograd.grad(device_forward(params)[0], params, create_graph=True)
-            graphs.append(LossGraph(params, hvp_from_grads(device_grads, params)))
-        return graphs
-
-    def _losses(self, forward_fn: Forward, inputs: Sequence[Tensor] = ()) -> list[Loss]:
-        """The loss as a function of the params and `inputs` (keyword tensors of `forward_fn`), then its copy on each helper device"""
-        copies = [(forward_fn, self.params, inputs), *(self._on_device(forward_fn, device, inputs) for device in self.devices)]
-        losses = []
-        for device_forward, params, device_inputs in copies:
-            if inputs:  # the keywords of the inputs become arguments
-                keywords = {name: x for x in device_inputs for name, y in device_forward.keywords.items() if y is x}
-                bound = {name: y for name, y in device_forward.keywords.items() if name not in keywords}
-                device_forward = partial(device_forward.func, *device_forward.args, **bound)
-            else:
-                keywords = {}
-            losses.append(Loss(
-                device_forward, {k: p.detach() for k, p in params.items()}, {k: x.detach() for k, x in keywords.items()}
-            ))
-        return losses
-
-    @classmethod
-    def _chunked_hvp(
-        cls, hvp_fns: Sequence[tuple[torch.device | str, HVP]], V: dict[str, Tensor], create_graph: bool = False
-    ) -> dict[str, Tensor]:
-        """H V in calls of 3 vectors (the last one of the rest: 1 or 2) dealt among `hvp_fns`"""
-        chunks = [dict(zip(V, chunk)) for chunk in zip(*(v.split(3) for v in V.values()))]
-        results: dict[int, dict[str, Tensor]] = {}
-        for d, items in cls._dealt(len(chunks), len(hvp_fns)):
-            device, hvp_fn = hvp_fns[d]
-            for c in items:
-                results[c] = hvp_fn({k: standard(v, device) for k, v in chunks[c].items()})
-        return {k: torch.cat([results[c][k].to(v.device) for c in range(len(chunks))]) for k, v in V.items()}
+    def _loss(self, forward_fn: Forward, inputs: Sequence[Tensor] = ()) -> Loss:
+        """The loss as a function of the params and `inputs` (keyword tensors of `forward_fn`)"""
+        params = {k: p.detach() for k, p in self.params.items()}
+        if not inputs:
+            return Loss(forward_fn, params, {})
+        assert isinstance(forward_fn, partial)
+        keywords = {name: x.detach() for x in inputs for name, y in forward_fn.keywords.items() if y is x}
+        bound = {name: y for name, y in forward_fn.keywords.items() if name not in keywords}
+        return Loss(partial(forward_fn.func, *forward_fn.args, **bound), params, keywords)
 
     # The forward step
 
     def _top_eigs(self, t: int, forward_fn: Forward) -> tuple[Tensor, dict[str, Tensor], int, int]:
         """(tracked eigenvalues, their eigenvectors, LOBPCG iterations, number of critical eigenvalues)"""
         with torch.no_grad():  # (`forward_fn` may hold tensors that require grad)
-            hvp_fn = partial(self._chunked_hvp, self._hvp_fns(forward_fn))
-            eigvals, eigvecs, eig_iters = hessian_eigs(hvp_fn, self.eigvecs, rtol=self.EIG_RTOL)
+            eigvals, eigvecs, eig_iters = hessian_eigs(self._hvp_fn(forward_fn), self.eigvecs, rtol=self.EIG_RTOL)
         n_critical = int((eigvals + self.wd > self.THRESHOLD / self.lr(t)).sum())
         assert n_critical <= self.N_EIGS, f"step {t}: more than N_EIGS = {self.N_EIGS} critical eigenvalues"
         return eigvals, eigvecs, eig_iters, n_critical
 
     @staticmethod
     def _graph_curvature(graph: LossGraph, u: dict[str, Tensor], v: dict[str, Tensor]) -> tuple[Tensor, dict[str, Tensor]]:
-        """u^T H v [] and its gradient {name: [*shape]} by stateful autograd, on the graph's device"""
+        """u^T H v [] and its gradient {name: [*shape]} by stateful autograd"""
         H_v = graph.hvp_fn(v, create_graph=True)
         curvature = torch.stack([(u[k] * H_v[k]).sum() for k in H_v]).sum()
         curvature_grad = torch.autograd.grad(
@@ -289,17 +229,16 @@ class CentralFlowState(SecondOrderState):
         return curvature.detach(), dict(zip(graph.params, curvature_grad))
 
     def _func_curvature(self, loss: Loss, u: dict[str, Tensor], v: dict[str, Tensor]) -> tuple[Tensor, dict[str, Tensor]]:
-        """u^T H v [] and its gradient {name: [*shape]} by torch.func, on the loss's device"""
+        """u^T H v [] and its gradient {name: [*shape]} by torch.func"""
         fn = COMPILED[curvature_grad] if self.compile else curvature_grad
         with torch.no_grad():  # (`forward_fn` may hold tensors that require grad)
             (curvature_grads, _), curvature_value = fn(*loss, u, v)
         return curvature_value, curvature_grads
 
-    def _pair_fns(self, forward_fn: Forward, grads: dict[str, Tensor]) -> list[tuple[torch.device, PairFn]]:
-        """(u, v) -> (u^T H v, its gradient) on this device, then on each helper device"""
+    def _pair_fn(self, forward_fn: Forward, grads: dict[str, Tensor]) -> PairFn:
         if self.STATEFUL:
-            return [(graph.device, partial(self._graph_curvature, graph)) for graph in self._loss_graphs(forward_fn, grads)]
-        return [(loss.device, partial(self._func_curvature, loss)) for loss in self._losses(forward_fn)]
+            return partial(self._graph_curvature, LossGraph(self.params, hvp_from_grads(grads, self.params)))
+        return partial(self._func_curvature, self._loss(forward_fn))
 
     @staticmethod
     def _symmetric(pairs: Tensor, k: int) -> Tensor:
@@ -309,26 +248,16 @@ class CentralFlowState(SecondOrderState):
         symmetric[rows, cols] = symmetric[cols, rows] = pairs
         return symmetric
 
-    def _pair_curvatures(
-        self, pair_fns: Sequence[tuple[torch.device, PairFn]], critical: dict[str, Tensor]
-    ) -> tuple[Tensor, dict[str, Tensor]]:
-        """u_i^T H u_j [k, k] and their gradients {name: [k, k, *shape]}, one pair at a time among `pair_fns`"""
+    def _pair_curvatures(self, pair_fn: PairFn, critical: dict[str, Tensor]) -> tuple[Tensor, dict[str, Tensor]]:
+        """u_i^T H u_j [k, k] and their gradients {name: [k, k, *shape]}, one pair at a time"""
         k = len(next(iter(critical.values())))
-        rows, cols = torch.triu_indices(k, k)
-        results: dict[int, tuple[Tensor, dict[str, Tensor]]] = {}
-        for d, items in self._dealt(len(rows), len(pair_fns)):
-            device, pair_fn = pair_fns[d]
-            U = {name: u.to(device) for name, u in critical.items()}
-            for n in items:
-                i, j = int(rows[n]), int(cols[n])
-                results[n] = pair_fn({name: standard(u[i]) for name, u in U.items()}, {name: standard(u[j]) for name, u in U.items()})
-        device = pair_fns[0][0]
-        curvatures = [results[n][0].to(device) for n in range(len(rows))]
-        curvature_grads = {name: [results[n][1][name].to(device) for n in range(len(rows))] for name in critical}
-        return (
-            self._symmetric(torch.stack(curvatures), k),
-            {name: self._symmetric(torch.stack(curvature_grads[name]), k) for name in critical},
-        )
+        pairs = [
+            pair_fn({name: standard(u[i]) for name, u in critical.items()}, {name: standard(u[j]) for name, u in critical.items()})
+            for i, j in torch.triu_indices(k, k).T.tolist()
+        ]
+        curvatures = self._symmetric(torch.stack([curvature for curvature, _ in pairs]), k)
+        curvature_grads = {name: self._symmetric(torch.stack([grads[name] for _, grads in pairs]), k) for name in critical}
+        return curvatures, curvature_grads
 
     def _flow_update(
         self, t: int, grads: dict[str, Tensor], curvatures: Tensor, curvature_grads: dict[str, Tensor]
@@ -367,7 +296,7 @@ class CentralFlowState(SecondOrderState):
             params = self._gradient_flow_step(t, grads)
         else:
             critical = {k: v[:n_critical] for k, v in eigvecs.items()}
-            curvatures, curvature_grads = self._pair_curvatures(self._pair_fns(forward_fn, grads), critical)
+            curvatures, curvature_grads = self._pair_curvatures(self._pair_fn(forward_fn, grads), critical)
             params, X = self._flow_update(t, grads, curvatures, curvature_grads)
         variances = torch.linalg.eigvalsh(X.detach()).flip(0).to(eigvals)  # along each oscillation direction, largest first
         stats = {f"eig/{i + 1}": eig for i, eig in enumerate(eigvals)} | {
@@ -384,57 +313,35 @@ class CentralFlowState(SecondOrderState):
     # The backward step. The cotangents are batched over the fns (the eval sets): [#fns, ...]
 
     def _pair_curvatures_vjp(
-        self, losses: Sequence[Loss], critical: dict[str, Tensor],
-        d_curvatures: Tensor, d_curvature_grads: dict[str, Tensor],
+        self, loss: Loss, critical: dict[str, Tensor], d_curvatures: Tensor, d_curvature_grads: dict[str, Tensor],
     ) -> tuple[list[Tensor], dict[str, Tensor]]:
         """Adjoint of `_pair_curvatures`, returns `d (params, inputs)` and
         `d critical eigenvectors`: one pair and fn at a time"""
         n_fns, k = d_curvatures.shape[:2]
-        rows, cols = torch.triu_indices(k, k)
         vjp_fn = COMPILED[curvature_grad_vjp] if self.compile else curvature_grad_vjp
         def symmetrize(d: Tensor, i: int, j: int) -> Tensor:
             """curvatures[i, j] == curvatures[j, i], so we need to add their gradients"""
             return d[:, i, j] if i == j else d[:, i, j] + d[:, j, i]
 
-        results: list[tuple[list[Tensor], list[Tensor]]] = []  # per device: (d (params, inputs), d critical)
-        for d, items in self._dealt(len(rows), len(losses)):
-            loss = losses[d]
-            U = {name: u.to(loss.device) for name, u in critical.items()}
-            d_inputs = [
-                torch.zeros(n_fns, *x.shape, dtype=x.dtype, device=loss.device)
-                for x in (*loss.params.values(), *loss.inputs.values())
-            ]
-            d_critical = [
-                torch.zeros(n_fns, *u.shape, dtype=u.dtype, device=loss.device)
-                for u in U.values()
-            ]
-            for n in items:
-                i, j = int(rows[n]), int(cols[n])
-                d_curvature = symmetrize(d_curvatures, i, j).to(loss.device)
-                d_curvature_grad = {
-                    name: symmetrize(d_C_grad, i, j).to(loss.device)
-                    for name, d_C_grad in d_curvature_grads.items()
-                }
-                for fn in range(n_fns):
-                    d_params, d_loss_inputs, d_u, d_v = vjp_fn(
-                        *loss,
-                        {name: standard(u[i]) for name, u in U.items()},
-                        {name: standard(u[j]) for name, u in U.items()},
-                        standard(d_curvature[fn]),
-                        {name: standard(d_C_grad[fn]) for name, d_C_grad in d_curvature_grad.items()},
-                    )
-                    for total, d_pair in zip(d_inputs, (*d_params.values(), *d_loss_inputs.values())):
-                        total[fn] += d_pair
-                    for total, d_first, d_second in zip(d_critical, d_u.values(), d_v.values()):
-                        total[fn, i] += d_first
-                        total[fn, j] += d_second
-            results.append((d_inputs, d_critical))
-
-        device = losses[0].device
-        return (  # sum gradients over all pairs
-            [torch.stack([d_x[n].to(device) for d_x, _ in results]).sum(0) for n in range(len(results[0][0]))],
-            {name: torch.stack([d_u[n].to(device) for _, d_u in results]).sum(0) for n, name in enumerate(critical)},
-        )
+        d_inputs = [x.new_zeros(n_fns, *x.shape) for x in (*loss.params.values(), *loss.inputs.values())]
+        d_critical = {name: u.new_zeros(n_fns, *u.shape) for name, u in critical.items()}
+        for i, j in torch.triu_indices(k, k).T.tolist():
+            d_curvature = symmetrize(d_curvatures, i, j)
+            d_curvature_grad = {name: symmetrize(d_C_grad, i, j) for name, d_C_grad in d_curvature_grads.items()}
+            for fn in range(n_fns):
+                d_params, d_loss_inputs, d_u, d_v = vjp_fn(
+                    *loss,
+                    {name: standard(u[i]) for name, u in critical.items()},
+                    {name: standard(u[j]) for name, u in critical.items()},
+                    standard(d_curvature[fn]),
+                    {name: standard(d_C_grad[fn]) for name, d_C_grad in d_curvature_grad.items()},
+                )
+                for total, d_pair in zip(d_inputs, (*d_params.values(), *d_loss_inputs.values())):
+                    total[fn] += d_pair
+                for name, total in d_critical.items():
+                    total[fn, i] += d_u[name]
+                    total[fn, j] += d_v[name]
+        return d_inputs, d_critical
 
     def _eigvecs_vjp(
         self, hvp_fn: HVP, loss: Loss, critical: dict[str, Tensor], eigvals: Tensor, d_critical: dict[str, Tensor],
@@ -455,10 +362,7 @@ class CentralFlowState(SecondOrderState):
             for name, (p, z) in dict_zip(self.params, unflatten(Z, shapes)).items()
         }
         grad_fn = COMPILED[curvature_grad] if self.compile else curvature_grad
-        d_inputs = [
-            torch.zeros(n_fns, *x.shape, dtype=x.dtype, device=x.device)
-            for x in (*loss.params.values(), *loss.inputs.values())
-        ]
+        d_inputs = [x.new_zeros(n_fns, *x.shape) for x in (*loss.params.values(), *loss.inputs.values())]
         for fn in range(n_fns):
             for i in range(k):
                 (d_params, d_loss_inputs), _ = grad_fn(
@@ -481,16 +385,13 @@ class CentralFlowState(SecondOrderState):
         grads = torch.autograd.grad(forward_fn(self.params)[0], self.params, create_graph=True)
         if next_state.n_critical == 0:
             params = self._gradient_flow_step(t, grads)
-            return torch.autograd.grad(
-                list(params.values()), inputs, list(cotangents), is_grads_batched=True
-            )
+            return grad_per_fn(list(params.values()), inputs, cotangents)
 
         curvatures = next_state.curvatures["curvatures"].detach().requires_grad_()
         curvature_grads = {name: C_grad.detach().requires_grad_() for name, C_grad in next_state.curvature_grads.items()}
         params = self._flow_update(t, grads, curvatures, curvature_grads)[0]
-        d_leaves = torch.autograd.grad(
-            list(params.values()), [*inputs, curvatures, *curvature_grads.values()], list(cotangents),
-            is_grads_batched=True, materialize_grads=True,
+        d_leaves = grad_per_fn(
+            list(params.values()), [*inputs, curvatures, *curvature_grads.values()], cotangents, materialize_grads=True
         )
         d_inputs, d_curvatures, d_curvature_grads = (
             d_leaves[: len(inputs)], d_leaves[len(inputs)], d_leaves[len(inputs) + 1 :]
@@ -499,12 +400,13 @@ class CentralFlowState(SecondOrderState):
 
         critical = next_state.critical
         with torch.no_grad():  # (torch.func from here on)
-            losses = self._losses(forward_fn, inputs[len(self.params) :])
+            loss = self._loss(forward_fn, inputs[len(self.params) :])
             d_pairs, d_critical = self._pair_curvatures_vjp(
-                losses, critical, d_curvatures, dict(zip(critical, d_curvature_grads))
+                loss, critical, d_curvatures, dict(zip(critical, d_curvature_grads))
             )
-            hvp_fn = partial(self._chunked_hvp, self._hvp_fns(forward_fn))
-            d_eigvecs = self._eigvecs_vjp(hvp_fn, losses[0], critical, curvatures.detach().diagonal(), d_critical)
+            d_eigvecs = self._eigvecs_vjp(
+                self._hvp_fn(forward_fn), loss, critical, curvatures.detach().diagonal(), d_critical
+            )
         return [d + d_p + d_e for d, d_p, d_e in zip(d_inputs, d_pairs, d_eigvecs)]
 
     def precond(self, t: int) -> Mapping[str, Tensor | float]:
@@ -538,7 +440,7 @@ class NewtonState(SecondOrderState):
             p = next(iter(self.params.values()))
             nan = torch.tensor(float('nan'), dtype=p.dtype, device=p.device)
             self.stats = {
-                "newton_iters": nan, "residual": nan, "min_eig": nan, "eig_iters": nan
+                "newton_iters": nan, "residual": nan, "eig/-1": nan, "eig_iters": nan
             }
 
     def _solve(
@@ -568,7 +470,7 @@ class NewtonState(SecondOrderState):
 
         stats = {
             "newton_iters": torch.full_like(res, n_iters), "residual": res,
-            "min_eig": min_eig, "eig_iters": torch.full_like(min_eig, eig_iters),
+            "eig/-1": min_eig, "eig_iters": torch.full_like(min_eig, eig_iters),
         }
         return replace(self, params=params, newton=newton, eigvec=eigvec, stats=stats)
 
@@ -591,15 +493,11 @@ class NewtonState(SecondOrderState):
         F = {k: r - Hx - shift * x for k, (r, Hx, x) in dict_zip(reg_grads, H_newton, newton).items()}
 
         adjoint, _, _ = self._solve(hvp_fn, shift, cotangents.params)
-        implicit = torch.autograd.grad(
-            list(F.values()), inputs, list(adjoint.values()), is_grads_batched=True
-        )
-        direct = torch.autograd.grad(
-            list(self), inputs, list(cotangents), is_grads_batched=True, materialize_grads=True
-        )
+        implicit = grad_per_fn(list(F.values()), inputs, adjoint.values())
+        direct = grad_per_fn(list(self), inputs, cotangents, materialize_grads=True)
         return [d - self.lr(t) * i for (d, i) in zip(direct, implicit)]
 
     def precond(self, t: int) -> Mapping[str, Tensor | float]:
         """The step size in low curvature directions (where Newton ~ SGD)"""
-        shift = self._shift(self.stats["min_eig"])
+        shift = self._shift(self.stats["eig/-1"])
         return {k: self.lr(t) / shift for k in self.params}

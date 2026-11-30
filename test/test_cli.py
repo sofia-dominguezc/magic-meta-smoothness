@@ -9,6 +9,7 @@ from click.testing import CliRunner
 import torch
 
 from experiments.evaluate import evaluate
+from experiments.flows_vs_gd import flows_vs_gd
 from experiments.tune_lr import tune_lr
 from main import Experiment, main
 from src.second_order import CentralFlowState
@@ -19,19 +20,19 @@ def no_rendering(monkeypatch):
     monkeypatch.setattr(Figure, "savefig", lambda self, path, **kwargs: Path(path).touch())
 
 
-def test_cli_end_to_end(tmp_path):
+def test_cli_end_to_end(tmp_path, float64):
     """new -> tune_lr -> retrain (twice) -> train -> magic -> evaluate on a tiny CPU config, with momentum.
-    MAGIC's predictions should agree with the retrained models (in float64: the loss changes are tiny)."""
+    MAGIC's predictions should agree with the retrained models (in float64, the `float64` fixture: the loss changes are tiny)."""
     d = str(tmp_path)
     runner = CliRunner()
-    result = runner.invoke(main, ["new", d, "--dataset", "majority", "--model", "mlp", "--width", "16", "--n-steps", "12", "--optimizer", "momentum", "--dtype", "fp64"], catch_exceptions=False)
+    result = runner.invoke(main, ["new", d, "--dataset", "majority", "--model", "mlp", "--width", "16", "--n-steps", "12", "--optimizer", "momentum"], catch_exceptions=False)
     assert result.exit_code == 0, result.output
     assert tune_lr(tmp_path, lrs=[0.05, 0.1], steps=6, show=False, magic=True, n_test=5) in (0.05, 0.1)
     assert (tmp_path / "lr_tuning_curves.png").exists() and (tmp_path / "lr_tuning_magic.png").exists()
     assert len(json.loads((tmp_path / "lr_tuning.json").read_text())["explosion_rate"]) == 2
     assert json.loads((tmp_path / "config.json").read_text())["lr"] in (0.05, 0.1)
     for args in [
-        ["retrain", d, "--kind", "drop", "--alpha", "0.025", "--alpha", "0.05", "--n-subsets", "2", "--vmap-limit", "3"],  # 4 models in 2 chunks (no full model)
+        ["retrain", d, "--kind", "drop", "--alpha", "0.025", "--alpha", "0.05", "--n-subsets", "2"],  # 4 models (no full model)
         ["retrain", d, "--kind", "drop", "--alpha", "0.025", "--n-subsets", "4"],  # 2 new models
         ["train", d, "--num-top-eigs", "2", "--num-neg-eigs", "1", "--eig-every", "2", "--eval-every", "4", "--n-test", "50", "--ema-decay", "0.9", "--curvature", "--no-show"],
         ["train", d, "--no-show"],  # exists: skipped
@@ -53,14 +54,13 @@ def test_cli_end_to_end(tmp_path):
     assert set(lin) == {"indices", "output", "d_weights"} and len(lin["indices"]) == 20
     assert (tmp_path / "full_model" / "final.pt").exists() and not (tmp_path / "full_model" / "start.pt").exists()
     logged = torch.load(tmp_path / "full_model" / "metrics.pt", weights_only=True)
-    assert {"loss", "acc", "margin", "params/out.weight", "grads/out.weight", "eig/1", "eig/2", "eig/-1", "eig/threshold", "eigvec/-1/out.weight",
-            "test_loss", "test_acc", "loss/ema", "test_loss/ema", "ema_hess/Hv", "ema_hess/vHv", "grad_hess/vHv"} <= set(logged)
-    assert len(logged["loss"]["step"]) == 12
-    assert not any(k.startswith("displacement/") for k in logged)  # train logs no displacements
-    assert "tangent/buffer/out.weight" not in logged and "tangent_hess/Hv" not in logged  # opt-in
-    assert logged["grad_hess/vHv"]["step"].tolist() == [0, 2, 4, 6, 8, 10] and logged["ema_hess/Hv"]["step"].tolist() == [2, 4, 6, 8, 10]  # not at start
-    assert len(logged["test_loss"]["step"]) == 4 and logged["eig/-1"]["step"].tolist() == [2, 4, 6, 8, 10]  # steps 0, 4, 8, 12; LOBPCG after start
-    torch.testing.assert_close(logged["eig/threshold"]["value"], torch.full((5,), 2 * 1.9 / json.loads((tmp_path / "config.json").read_text())["lr"], dtype=torch.float64))  # momentum 0.9: 2 (1 + 0.9) / lr
+    assert {"loss", "acc", "margin", "param_norm", "grad_norm", "grad_displacement", "eig/1", "eig/2", "eig/-1", "eig/threshold",
+            "test_loss", "test_acc", "test_loss/ema", "ema_hess/Hv", "ema_hess/vHv", "grad_hess/vHv"} <= set(logged)
+    assert len(logged["loss"]["step"]) == 12 and all(m["value"].ndim == 1 for m in logged.values())
+    assert "tangent_norm" not in logged and "tangent_hess/Hv" not in logged  # opt-in
+    assert logged["grad_hess/vHv"]["step"].tolist() == [0, 2, 4, 6, 8, 10] and logged["ema_hess/Hv"]["step"].tolist() == [2, 4, 6, 8, 10]  # no EMA at start
+    assert len(logged["test_loss"]["step"]) == 4 and logged["eig/-1"]["step"].tolist() == [0, 2, 4, 6, 8, 10]  # tests at steps 0, 4, 8, 12
+    torch.testing.assert_close(logged["eig/threshold"]["value"], torch.full((6,), 2 * 1.9 / json.loads((tmp_path / "config.json").read_text())["lr"], dtype=torch.float64))  # momentum 0.9: 2 (1 + 0.9) / lr
     magic_metrics = torch.load(tmp_path / "magic" / "metrics.pt", weights_only=True)  # of the last magic call that computed something
     assert set(magic_metrics) == {"f/0", "d_state/0", "d_weights/0"}  # 1 subset: scalars only
     assert all(len(m["step"]) == 12 and m["value"].ndim == 1 for m in magic_metrics.values())  # (one per step)
@@ -73,29 +73,31 @@ def test_cli_end_to_end(tmp_path):
     assert (tmp_path / "evaluation" / "alpha.png").exists() and (tmp_path / "evaluation" / "results.json").exists()
 
 
-def test_start_and_randn(tmp_path):
+def test_start_and_randn(tmp_path, float64):
     """Noising the weights only from step 6 on, evaluated at step 12: the state at step 6 is trained once (full_model/start.pt),
     the retrained models, the full model and magic start there."""
     d = str(tmp_path)
     runner = CliRunner()
     for args in [
-        ["new", d, "--dataset", "majority", "--model", "mlp", "--width", "16", "--loss", "mse", "--lr", "0.1", "--n-steps", "12", "--start", "6", "--dtype", "fp64"],
+        ["new", d, "--dataset", "majority", "--model", "mlp", "--width", "16", "--loss", "mse", "--lr", "0.1", "--n-steps", "12", "--start", "6"],
         ["retrain", d, "--kind", "randn", "--alpha", "0.01", "--n-subsets", "3"],
         ["train", d, "--eval-every", "0", "--tangent", "--curvature", "--eig-every", "3", "--no-show"],
         ["magic", d, "--no-show"],
     ]:
         result = runner.invoke(main, args, catch_exceptions=False)
         assert result.exit_code == 0, result.output
-    assert set(torch.load(tmp_path / "full_model" / "final.pt", weights_only=True)) == {"params", "lr", "wd", "stats"}
+    final = torch.load(tmp_path / "full_model" / "final.pt", weights_only=True)
+    assert set(final) == {"step", "state", "log"} and final["step"] == 12 and set(final["state"]) == {"params", "lr", "wd", "stats"}
     logged = torch.load(tmp_path / "full_model" / "metrics.pt", weights_only=True)
-    assert "tangent/params/out.weight" in logged and logged["loss"]["step"][0] == 6 and "test_loss" not in logged
-    assert logged["grad_hess/vHv"]["step"].tolist() == [6, 9] and all(torch.isfinite(logged[f"{d}_hess/{k}"]["value"]).all() for d in ("grad", "tangent", "ema") for k in ("Hv", "vHv"))
+    assert "tangent_norm" in logged and logged["loss"]["step"][0] == 6 and "test_loss" not in logged
+    assert logged["grad_hess/vHv"]["step"].tolist() == [6, 9] and all(torch.isfinite(logged[f"{v}_hess/{k}"]["value"]).all() for v in ("grad", "tangent", "ema") for k in ("Hv", "vHv"))
     assert logged["ema_hess/vHv"]["step"].tolist() == [9] and (logged["grad_hess/Hv"]["value"] >= logged["grad_hess/vHv"]["value"].abs()).all()  # Cauchy-Schwarz
     assert "eig/1" not in logged and torch.equal(logged["eig/threshold"]["value"], torch.full((2,), 20.0, dtype=torch.float64))  # 2 / lr
     pert = torch.load(tmp_path / "retrained" / "randn_0.01_2" / "perturbation.pt", weights_only=True)
     assert (tmp_path / "retrained" / "randn_0.01_2" / "final.pt").exists() and (pert["kind"], pert["alpha"]) == ("randn", 0.01)
     assert pert["weights"].shape == (512,) and not torch.equal(pert["weights"], torch.ones(512))
-    assert set(torch.load(tmp_path / "full_model" / "start.pt", weights_only=True)) == {"params", "lr", "wd", "stats"}
+    start = torch.load(tmp_path / "full_model" / "start.pt", weights_only=True)
+    assert set(start) == {"step", "state"} and start["step"] == 6
     assert torch.load(tmp_path / "full_model" / "metrics.pt", weights_only=True)["loss"]["step"][0] == 6  # no log before `start`
     results = evaluate(tmp_path, show=False)
     assert [(g["kind"], g["alpha"], len(g["runs"])) for g in results["groups"]] == [("randn", 0.01, 3)]
@@ -103,29 +105,25 @@ def test_start_and_randn(tmp_path):
     assert not (tmp_path / "evaluation" / "alpha.png").exists()  # a single (kind, alpha)
 
 
-def test_sharpness(tmp_path):
+def test_sharpness(tmp_path, float64):
     """The sharpness optimizer (SGD with the step size 2 / top Hessian eigenvalue, a second-order step with aux state) runs
     through train and magic."""
     d = str(tmp_path)
     runner = CliRunner()
     for args in [
-        ["new", d, "--dataset", "majority", "--model", "mlp", "--width", "16", "--optimizer", "sharpness", "--lr", "1", "--n-steps", "6", "--dtype", "fp64"],
+        ["new", d, "--dataset", "majority", "--model", "mlp", "--width", "16", "--optimizer", "sharpness", "--lr", "1", "--n-steps", "6"],
         ["train", d, "--eval-every", "3", "--n-test", "20", "--no-show"],
         ["magic", d, "--n-test", "5", "--no-show"],
     ]:
         result = runner.invoke(main, args, catch_exceptions=False)
         assert result.exit_code == 0, result.output
-    final = torch.load(tmp_path / "full_model" / "final.pt", weights_only=True)
-    assert set(final) == {"params", "lr", "wd", "eigvec", "stats"} and torch.isfinite(final["stats"]["sharpness"])
+    final = torch.load(tmp_path / "full_model" / "final.pt", weights_only=True)["state"]
+    assert set(final) == {"params", "lr", "wd", "eigvec", "stats"} and torch.isfinite(final["stats"]["eig/1"])
     lin = torch.load(tmp_path / "magic" / "5_examples_0" / "linearization.pt", weights_only=True)
     assert torch.isfinite(lin["d_weights"]).all() and (lin["d_weights"] != 0).any()
     full_metrics = torch.load(tmp_path / "full_model" / "metrics.pt", weights_only=True)
-    assert "eig_iters" in full_metrics and len(full_metrics["sharpness"]["step"]) == 6 and torch.isfinite(full_metrics["sharpness"]["value"]).all()  # the stats
-    logged = full_metrics
-    assert "tangent/params/out.weight" not in logged and "lobpcg_iters/1" not in logged  # the step's eigenpair, no LOBPCG
-    assert logged["eig/1"]["step"].tolist() == list(range(6)) and "eigvec/1/out.weight" in logged
-    torch.testing.assert_close(logged["eig/1"]["value"], logged["sharpness"]["value"])  # the step's own top eigenvalue, unscaled
-    torch.testing.assert_close(logged["eig/threshold"]["value"], logged["sharpness"]["value"])  # lr 1: 2 / (2 / sharpness)
+    assert "eig_iters" in full_metrics and "lobpcg_iters/1" not in full_metrics  # the step's own top eigenvalue (its stats)
+    assert full_metrics["eig/1"]["step"].tolist() == list(range(6)) and torch.isfinite(full_metrics["eig/1"]["value"]).all()
     magic_metrics = torch.load(tmp_path / "magic" / "metrics.pt", weights_only=True)
     assert set(magic_metrics) == {"f/0", "d_state/0", "d_weights/0"}
 
@@ -143,8 +141,8 @@ def test_bf16(tmp_path):
         result = runner.invoke(main, args, catch_exceptions=False)
         assert result.exit_code == 0, result.output
     logged = torch.load(tmp_path / "full_model" / "metrics.pt", weights_only=True)
-    assert {"lr", "eig/1", "tangent/params/out.weight"} <= set(logged)
-    final = torch.load(tmp_path / "full_model" / "final.pt", weights_only=True)["params"]
+    assert {"lr", "eig/1", "tangent_norm"} <= set(logged)
+    final = torch.load(tmp_path / "full_model" / "final.pt", weights_only=True)["state"]["params"]
     assert all(p.dtype == torch.float32 for p in final.values())
     lin = torch.load(tmp_path / "magic" / "1_examples_0" / "linearization.pt", weights_only=True)
     assert torch.isfinite(lin["d_weights"]).all() and (lin["d_weights"] != 0).any()
@@ -152,20 +150,20 @@ def test_bf16(tmp_path):
     assert len(results["groups"][0]["runs"]) == 2
 
 
-def test_centralflow(tmp_path):
+def test_centralflow(tmp_path, float64):
     """The central flow optimizer (SUBSTEPS second-order steps per config step, with its eigenvectors as aux state and an
     implicit backward) runs through train and magic, and holds the top Hessian eigenvalue at 2 / lr."""
     d = str(tmp_path)
     runner = CliRunner()
     for args in [
-        ["new", d, "--dataset", "majority", "--model", "mlp", "--width", "16", "--optimizer", "centralflow", "--lr", "2", "--n-steps", "3", "--dtype", "fp64"],
+        ["new", d, "--dataset", "majority", "--model", "mlp", "--width", "16", "--optimizer", "centralflow", "--lr", "2", "--n-steps", "3"],
         ["train", d, "--eval-every", "2", "--n-test", "20", "--no-show"],
         ["magic", d, "--n-test", "5", "--no-show"],
     ]:
         result = runner.invoke(main, args, catch_exceptions=False)
         assert result.exit_code == 0, result.output
-    final = torch.load(tmp_path / "full_model" / "final.pt", weights_only=True)
-    assert set(final) == {"params", "lr", "wd", "eigvecs", "curvatures", "curvature_grads", "stats", "compile", "devices"}
+    final = torch.load(tmp_path / "full_model" / "final.pt", weights_only=True)["state"]
+    assert set(final) == {"params", "lr", "wd", "eigvecs", "curvatures", "curvature_grads", "stats", "compile"}
     assert all(v.shape == (2, *final["params"][k].shape) for k, v in final["eigvecs"].items())  # n_critical 1 + 1
     logged = torch.load(tmp_path / "full_model" / "metrics.pt", weights_only=True)
     n_substeps = 3 * CentralFlowState.SUBSTEPS
@@ -178,70 +176,63 @@ def test_centralflow(tmp_path):
     assert torch.isfinite(lin["d_weights"]).all() and (lin["d_weights"] != 0).any()
 
 
-def test_newton(tmp_path):
+def test_newton(tmp_path, float64):
     """The newton optimizer (damped Newton by MINRES: a second-order step with aux state and an implicit backward) runs
     through train and magic."""
     d = str(tmp_path)
     runner = CliRunner()
     for args in [
-        ["new", d, "--dataset", "majority", "--model", "mlp", "--width", "16", "--optimizer", "newton", "--lr", "1", "--n-steps", "6", "--dtype", "fp64"],
+        ["new", d, "--dataset", "majority", "--model", "mlp", "--width", "16", "--optimizer", "newton", "--lr", "1", "--n-steps", "6"],
         ["train", d, "--num-top-eigs", "1", "--eig-every", "2", "--eval-every", "3", "--n-test", "20", "--no-show"],
         ["magic", d, "--n-test", "5", "--no-show"],
     ]:
         result = runner.invoke(main, args, catch_exceptions=False)
         assert result.exit_code == 0, result.output
-    final = torch.load(tmp_path / "full_model" / "final.pt", weights_only=True)
+    final = torch.load(tmp_path / "full_model" / "final.pt", weights_only=True)["state"]
     assert set(final) == {"params", "lr", "wd", "damping", "rtol", "newton", "eigvec", "stats"}
     assert final["damping"] == 0.1 and 0 < final["stats"]["newton_iters"] < 100 and torch.isfinite(final["stats"]["residual"])  # converged
     lin = torch.load(tmp_path / "magic" / "5_examples_0" / "linearization.pt", weights_only=True)
     assert torch.isfinite(lin["d_weights"]).all() and (lin["d_weights"] != 0).any()
     logged = torch.load(tmp_path / "full_model" / "metrics.pt", weights_only=True)
-    assert {"newton_iters", "eig_iters", "residual", "min_eig"} <= set(logged) and len(logged["min_eig"]["step"]) == 6  # the stats
-    assert "tangent/params/out.weight" not in logged and torch.isfinite(logged["eig/1"]["value"]).all()
-    assert logged["eig/1"]["step"].tolist() == [2, 4] and logged["eig/-1"]["step"].tolist() == list(range(6))  # LOBPCG after start; the step's own min eig
-    torch.testing.assert_close(logged["eig/-1"]["value"], logged["min_eig"]["value"])  # unscaled
-    torch.testing.assert_close(logged["eig/threshold"]["value"], 2 * ((-2 * logged["min_eig"]["value"]).clamp_min(0) + 0.1))  # 2 / (lr / shift), lr 1, damping 0.1
+    assert {"newton_iters", "eig_iters", "residual"} <= set(logged) and torch.isfinite(logged["eig/1"]["value"]).all()
+    assert logged["eig/1"]["step"].tolist() == [0, 2, 4] and logged["eig/-1"]["step"].tolist() == list(range(6))  # LOBPCG; the step's own min eig (its stats)
+    shift = (-2 * logged["eig/-1"]["value"]).clamp_min(0) + 0.1  # of each step: the next one's step size is lr / shift (lr 1, damping 0.1)
+    torch.testing.assert_close(logged["eig/threshold"]["value"][1:], 2 * shift[[1, 3]])
     magic_metrics = torch.load(tmp_path / "magic" / "metrics.pt", weights_only=True)
     assert set(magic_metrics) == {"f/0", "d_state/0", "d_weights/0"}
 
 
-def test_prune(tmp_path):
-    """`prune`: the losses saved by the evaluation give the same results"""
+def test_d_weights_of_perturbed_steps(tmp_path, float64):
+    """df/dw is nonzero exactly on the examples of a batch of the steps `start` to `n_steps`; an existing dir of a retrained model is skipped"""
     d = str(tmp_path)
     runner = CliRunner()
+    (tmp_path / "retrained" / "randn_0.01_1").mkdir(parents=True)  # claimed by another process
     for args in [
-        ["new", d, "--dataset", "majority", "--model", "mlp", "--width", "16", "--loss", "mse", "--lr", "0.1", "--n-steps", "8", "--start", "2", "--dtype", "fp64"],
+        ["new", d, "--dataset", "majority", "--model", "mlp", "--width", "16", "--loss", "mse", "--lr", "0.1", "--n-steps", "8", "--start", "2"],
         ["retrain", d, "--kind", "randn", "--alpha", "0.01", "--n-subsets", "3"],
         ["train", d, "--eval-every", "0", "--no-show"],
         ["magic", d, "--n-test", "5", "--n-subsets", "2", "--no-show"],
     ]:
         result = runner.invoke(main, args, catch_exceptions=False)
         assert result.exit_code == 0, result.output
+        if args[0] == "retrain":
+            assert "skipping" in result.output
+    assert sorted(p.parent.name for p in tmp_path.glob("retrained/*/final.pt")) == ["randn_0.01_0", "randn_0.01_2"]
     exp = Experiment(tmp_path, "cpu", False)
     lin = torch.load(tmp_path / "magic" / "5_examples_1" / "linearization.pt", weights_only=True)
     mask = torch.zeros(len(exp.train_ds), dtype=torch.bool)  # the examples of a batch of the steps 2-7
     mask[torch.cat([exp.loader.get_batch(t)[2] for t in range(2, 8)])] = True
     assert (lin["d_weights"][~mask] == 0).all() and (lin["d_weights"][mask] != 0).all()
-    results_all = evaluate(tmp_path, show=False)
-    assert all(g["pooled"]["ccc"] > 0.9 for g in results_all["groups"]), [g["pooled"] for g in results_all["groups"]]
-
-    # the states go, the losses saved by the evaluation (losses.json) give the same evaluation
-    result = runner.invoke(main, ["prune", d, "-y"], catch_exceptions=False)
-    assert result.exit_code == 0 and "deleted 5 files" in result.output, result.output
-    assert not list(tmp_path.glob("*/*/final.pt")) and not (tmp_path / "full_model" / "final.pt").exists()
-    assert set(json.loads((tmp_path / "retrained" / "randn_0.01_0" / "losses.json").read_text())) == {"final"}
-    pruned = evaluate(tmp_path, show=False)
-    assert pruned["groups"][0]["reals"] == results_all["groups"][0]["reals"] and pruned["magic"]["magic"]["full"] == results_all["magic"]["magic"]["full"]
-    with pytest.raises(click.UsageError, match="pruned"):  # an eval set never evaluated needs the states
-        exp.eval_losses(tmp_path / "full_model", [exp.test_ds.subset(3, index=0)])
+    results = evaluate(tmp_path, show=False)
+    assert all(g["pooled"]["ccc"] > 0.9 for g in results["groups"]), [g["pooled"] for g in results["groups"]]
 
 
-def test_checkpoints_and_resume(tmp_path, monkeypatch):
+def test_checkpoints_and_resume(tmp_path, monkeypatch, float64):
     """`train --checkpoint-every` saves the states magic backpropagates between, and a train / magic killed after a
     checkpoint continues from it: the same final state, logs and df/dw as the plain run."""
     from src.data import Loader
     runner = CliRunner()
-    new = ["--dataset", "majority", "--model", "mlp", "--width", "16", "--optimizer", "momentum", "--lr", "0.1", "--n-steps", "8", "--dtype", "fp64"]
+    new = ["--dataset", "majority", "--model", "mlp", "--width", "16", "--optimizer", "momentum", "--lr", "0.1", "--n-steps", "8"]
     train = ["--num-top-eigs", "2", "--eig-every", "2", "--eval-every", "4", "--n-test", "20", "--tangent", "--no-show"]
     plain, killed = tmp_path / "plain", tmp_path / "killed"
     for args in [["new", str(plain), *new], ["train", str(plain), *train], ["magic", str(plain), "--n-test", "5", "--n-subsets", "2", "--no-show"],
@@ -261,7 +252,7 @@ def test_checkpoints_and_resume(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="killed"):
         runner.invoke(main, ["train", str(killed), *train, "--checkpoint-every", "3"], catch_exceptions=False)
     assert sorted(p.name for p in (killed / "full_model" / "checkpoints").iterdir()) == ["3.pt", "6.pt"]
-    assert torch.load(killed / "full_model" / "resume.pt", weights_only=True)["step"] == 6 and not (killed / "full_model" / "final.pt").exists()
+    assert torch.load(killed / "full_model" / "final.pt", weights_only=True)["step"] == 6
     partial = torch.load(killed / "full_model" / "metrics.pt", weights_only=True)  # the logs so far, plotted
     assert partial["loss"]["step"].max() < 6 and (killed / "full_model" / "metrics.png").exists()
     with pytest.raises(click.UsageError, match="train"):
@@ -269,11 +260,10 @@ def test_checkpoints_and_resume(tmp_path, monkeypatch):
     monkeypatch.setattr(Loader, "get_batch", get_batch)
     result = runner.invoke(main, ["train", str(killed), *train, "--checkpoint-every", "3"], catch_exceptions=False)
     assert result.exit_code == 0 and "continuing" in result.output, result.output
-    assert not (killed / "full_model" / "resume.pt").exists()
-    final, ref = (torch.load(d / "full_model" / "final.pt", weights_only=True) for d in (killed, plain))
+    final, ref = (torch.load(d / "full_model" / "final.pt", weights_only=True)["state"] for d in (killed, plain))
     torch.testing.assert_close((final["params"], final["buffer"]), (ref["params"], ref["buffer"]), rtol=0, atol=0)
     logged, ref = (torch.load(d / "full_model" / "metrics.pt", weights_only=True) for d in (killed, plain))
-    assert {"eig/1", "test_loss/ema", "tangent/params/out.weight"} <= set(logged)
+    assert {"eig/1", "test_loss/ema", "tangent_norm"} <= set(logged)
     torch.testing.assert_close(logged, ref, rtol=0, atol=0)
 
     magic_args = ["magic", str(killed), "--n-test", "5", "--n-subsets", "2", "--passes", "1", "--no-show"]
@@ -294,59 +284,14 @@ def test_checkpoints_and_resume(tmp_path, monkeypatch):
     torch.testing.assert_close(logged["d_weights/1"]["value"], ref["d_weights/1"]["value"])
 
 
-def test_seeds(tmp_path):
-    """n_seeds 2 trains the models of init seeds 3 and 4 vmapped: each seed's logs, final state and MAGIC df/dw are those of its own single run"""
-    runner = CliRunner()
-    config = ["--dataset", "majority", "--model", "mlp", "--width", "16", "--n-steps", "6", "--lr", "0.1", "--dtype", "fp64"]
-    for name, seeds in (("both", ["--init-seed", "3", "--n-seeds", "2"]), ("seed3", ["--init-seed", "3"]), ("seed4", ["--init-seed", "4"])):
-        for args in (["new", str(tmp_path / name), *config, *seeds], ["train", str(tmp_path / name), "--eval-every", "2", "--n-test", "0", "--no-show"]):
-            result = runner.invoke(main, args, catch_exceptions=False)
-            assert result.exit_code == 0, result.output
-    both = torch.load(tmp_path / "both" / "full_model" / "metrics.pt", weights_only=True)
-    final = torch.load(tmp_path / "both" / "full_model" / "final.pt", weights_only=True)
-    for r, name in enumerate(("seed3", "seed4")):
-        single = torch.load(tmp_path / name / "full_model" / "metrics.pt", weights_only=True)
-        assert set(single) == set(both)
-        for k in single:
-            torch.testing.assert_close(both[k]["value"][:, r], single[k]["value"], msg=k)
-        single_final = torch.load(tmp_path / name / "full_model" / "final.pt", weights_only=True)
-        for k, p in single_final["params"].items():
-            torch.testing.assert_close(final["params"][k][r], p)
-    for name in ("both", "seed3", "seed4"):
-        result = runner.invoke(main, ["magic", str(tmp_path / name), "--n-test", "3", "--no-show"], catch_exceptions=False)
-        assert result.exit_code == 0, result.output
-    both_lin = torch.load(tmp_path / "both" / "magic" / "3_examples_0" / "linearization.pt", weights_only=True)
-    for r, name in enumerate(("seed3", "seed4")):
-        single_lin = torch.load(tmp_path / name / "magic" / "3_examples_0" / "linearization.pt", weights_only=True)
-        torch.testing.assert_close(both_lin["output"][r], single_lin["output"])
-        torch.testing.assert_close(both_lin["d_weights"][r], single_lin["d_weights"])
-    with pytest.raises(click.UsageError):
-        main.main(["retrain", str(tmp_path / "both")], standalone_mode=False)
-
-
-def test_extend(tmp_path):
-    """A 2-seed run of 6 steps extended to 10 (--extend-to, twice: the second is a no-op) logs what a 10-step run does, but the
-    EMA of the params, restarted at step 6, and grad_displacement at step 6 (no previous gradients)"""
-    runner = CliRunner()
-    config = ["--dataset", "majority", "--model", "mlp", "--width", "16", "--lr", "0.1", "--dtype", "fp64", "--n-seeds", "2"]
-    train = ["--eval-every", "2", "--n-test", "0", "--ema-gamma", "0", "--checkpoint-every", "4", "--no-show"]
-    for args in (["new", str(tmp_path / "ext"), *config, "--n-steps", "6"], ["train", str(tmp_path / "ext"), *train],
-                 ["train", str(tmp_path / "ext"), *train, "--extend-to", "10"], ["train", str(tmp_path / "ext"), *train, "--extend-to", "10"],
-                 ["new", str(tmp_path / "ref"), *config, "--n-steps", "10"], ["train", str(tmp_path / "ref"), *train]):
-        result = runner.invoke(main, args, catch_exceptions=False)
-        assert result.exit_code == 0, result.output
-    assert json.loads((tmp_path / "ext" / "config.json").read_text())["n_steps"] == 10
-    ext, ref = (torch.load(tmp_path / name / "full_model" / "metrics.pt", weights_only=True) for name in ("ext", "ref"))
-    assert set(ext) == set(ref)
-    ref["grad_displacement"] = {name: v[ref["grad_displacement"]["step"] != 6] for name, v in ref["grad_displacement"].items()}
-    for k in ref:
-        assert ext[k]["step"].tolist() == ref[k]["step"].tolist(), k
-        if k.endswith("/ema_short"):  # the same until the restart
-            torch.testing.assert_close(ext[k]["value"][ext[k]["step"] < 6], ref[k]["value"][ref[k]["step"] < 6])
-        else:
-            torch.testing.assert_close(ext[k]["value"], ref[k]["value"], msg=k)
-    for name in ("ext", "ref"):
-        assert not (tmp_path / name / "full_model" / "resume.pt").exists()
-    final_ext, final_ref = (torch.load(tmp_path / name / "full_model" / "final.pt", weights_only=True) for name in ("ext", "ref"))
-    for k, p in final_ref["params"].items():
-        torch.testing.assert_close(final_ext["params"][k], p)
+def test_flows_vs_gd(tmp_path, float64):
+    """GD, the central flow and Edge Flow side by side; --no-cf / --no-ef drop a flow"""
+    result = CliRunner().invoke(main, ["new", str(tmp_path), "--dataset", "majority", "--model", "mlp", "--width", "16", "--lr", "2", "--n-steps", "3"], catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    metrics = flows_vs_gd(tmp_path, eig_every=1, eval_every=2, n_test=20, window=2)
+    assert {"loss/gd", "loss/cf", "loss/ef", "loss/gd_avg", "loss/cf+osc", "test_acc/ef", "distance/gd-cf", "distance/gd-ef", "travel/gd",
+            "eig/gd", "eig/cf", "eig/ef", "eig/threshold", "oscillation/cf", "oscillation/gd-cf", "oscillation/ef", "oscillation/gd-ef", "n_critical/cf"} <= set(metrics)
+    assert all(torch.isfinite(m["value"]).all() for m in metrics.values()) and metrics["loss/cf"]["step"].tolist() == [0, 1, 2, 3]
+    assert (tmp_path / "vs_gd" / "metrics.png").exists()
+    assert not any("cf" in name for name in flows_vs_gd(tmp_path, cf=False, n_test=20))
+    assert not any("ef" in name for name in flows_vs_gd(tmp_path, ef=False, n_test=20))

@@ -4,9 +4,8 @@ Compare MAGIC's linear predictions (DIR/magic) with the retrained models (DIR/re
   python -m experiments.evaluate DIR [--device cpu] [--no-show] [--extra-step]
 
 Every data point is (predicted, real) change of f = the loss on one eval subset, for one retrained model, where
-predicted = d_weights @ (w - 1) (MAGIC's linearization) and real = f(retrained model) - f(DIR/full_model/final.pt). The losses are read from the models' losses.json where saved by an earlier
-evaluation (`Experiment.eval_losses`), so pruned experiments (`main.py prune`) can be re-evaluated; the full model's
-f falls back to the one saved by `magic`. The models are grouped by their perturbation (kind, alpha).
+predicted = d_weights @ (w - 1) (MAGIC's linearization) and real = f(retrained model) - f(DIR/full_model/final.pt).
+The models are grouped by their perturbation (kind, alpha).
 Outputs, in DIR/evaluation, with <group> = <kind>_<alpha>:
 
 - <group>.png: one panel per eval subset (a square-ish block of panels per eval subset size), one point per
@@ -33,8 +32,9 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
-from main import Experiment, has_model, load_renamed
+from main import Experiment
 from src.logging import fig_title
+from src.magic import to_device
 
 
 def natural(name: str) -> list:
@@ -177,13 +177,22 @@ def plot_alpha(groups: list[dict], out_path: Path, title: str = "", metrics: tup
     fig.savefig(out_path, dpi=150)
 
 
+def eval_losses(exp: Experiment, model_dir: Path, eval_sets: list[torch.Tensor], extra_step: bool = False) -> torch.Tensor:
+    """The loss of model_dir/final.pt on each eval set (test indices) [n_fns], after one more training step if `extra_step`"""
+    state = exp.load_state(model_dir / "final.pt")
+    if extra_step:
+        state = exp.magic.train(state, n_steps=1, start=sum(exp.steps), pbar=False)
+    params = to_device(state.params, exp.device)
+    return torch.stack([exp.objective.eval_loss(params, exp.test_loader.iter_batches(idx))[0] for idx in eval_sets]).cpu()
+
+
 def evaluate(exp_dir: Path, device: str = "cpu", show: bool = True, extra_step: bool = False) -> dict:
     """`extra_step`: also the reference of the real changes after one more training
     step of every model."""
     exp = Experiment(exp_dir, device)
     cfg = exp.cfg
     runs = {d: torch.load(d / "perturbation.pt", weights_only=True)
-            for d in sorted((exp_dir / "retrained").glob("*"), key=lambda d: natural(d.name)) if has_model(d)}  # dir -> {weights, kind, alpha}
+            for d in sorted((exp_dir / "retrained").glob("*"), key=lambda d: natural(d.name)) if (d / "final.pt").exists()}  # dir -> {weights, kind, alpha}
     if not runs:
         raise click.UsageError(f"no retrained models in {exp_dir / 'retrained'}: run `python main.py retrain`")
     out_dir = exp_dir / "evaluation"
@@ -191,7 +200,7 @@ def evaluate(exp_dir: Path, device: str = "cpu", show: bool = True, extra_step: 
     results: dict = {"magic": {}, "groups": []}
     extra_label, extra_method = "real change after one more step", "the models one step further"
     magic_dir = exp_dir / "magic"
-    lins = {d: load_renamed(d / "linearization.pt")
+    lins = {d: torch.load(d / "linearization.pt", weights_only=True)
             for d in magic_dir.glob("*") if (d / "linearization.pt").exists()}  # dir -> {indices, output, d_weights}
     lins = dict(sorted(lins.items(), key=lambda item: (len(item[1]["indices"]), natural(item[0].name))))
     if not lins:
@@ -200,15 +209,9 @@ def evaluate(exp_dir: Path, device: str = "cpu", show: bool = True, extra_step: 
     outputs, d_weights = torch.stack([l["output"] for l in lins.values()]), torch.stack([l["d_weights"] for l in lins.values()])  # [n_fns], [n_fns, N]
     click.echo(f"evaluating {len(lins)} eval sets on {len(runs)} retrained models")
     steps = [False, True] if extra_step else [False]
-    try:
-        f_full = [exp.eval_losses(exp_dir / "full_model", eval_sets, extra_step=e) for e in steps]  # [n_fns], and after the extra step
-    except click.UsageError as e:
-        if extra_step:
-            raise
-        click.echo(f"{e.message}: using the full model's f saved by magic")
-        f_full = [outputs]
+    f_full = [eval_losses(exp, exp_dir / "full_model", eval_sets, extra_step=e) for e in steps]  # [n_fns], and after the extra step
     preds = torch.stack([d_weights @ (p["weights"] - 1).to(d_weights.dtype) for p in runs.values()], 1).numpy()  # f(w) - f(1) ~ d_weights @ (w - 1); [n_fns, n_runs]
-    reals, extra_reals = (torch.stack([exp.eval_losses(d, eval_sets, extra_step=e) - f_full[i] for d in tqdm(runs, desc="retrained models")], 1).numpy()
+    reals, extra_reals = (torch.stack([eval_losses(exp, d, eval_sets, extra_step=e) - f_full[i] for d in tqdm(runs, desc="retrained models")], 1).numpy()
                           if i < len(f_full) else None for i, e in enumerate((False, True)))
     full = outputs.numpy()
 

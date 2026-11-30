@@ -1,26 +1,23 @@
 """
-Redraw <dir>/metrics.png (scalars) and <dir>/metrics_norms[_<group>].png (norms) from the saved <dir>/metrics.pt of DIR/full_model,
-DIR/magic and DIR/rayleigh, without retraining (e.g. after a change of `logging.plot_metrics`, or
-to switch the scales):
+Redraw <dir>/metrics.png from the saved <dir>/metrics.pt of DIR/full_model and DIR/magic, without retraining (e.g. after a
+change of `logging.plot_metrics`, or to switch the scales):
   python -m experiments.replot all DIR [DIR ...] [--yscale log|linear]
-  python -m experiments.replot zoom DIR --start S --n-steps N   # only the steps S to S + N (of the config: edge flow substeps
-      are scaled) of DIR/full_model and DIR/magic, into <dir>/metrics_zoom_<S>_<S+N>[_norms...].png next to the full plots
---yscale: of all the norm panels (full_model: params, grads, tangent, eigvec; magic: d_state) and of the norm-like scalar panels
-(d_weights, displacements, total norms) and the eigenvalues "eig" (default: the Logger's, log for the norms and linear for "eig").
---log-derivative: also <dir>/metrics_norms_dlog.png, for the "tangent/..." (full_model) and "d_state" (magic, rayleigh) panels: the
-growth per step of y_n = max op norm over the panel's tensors (y_{n+1} / y_n for the tangent, y_n / y_{n+1} for df/ds_t;
-linear scale) with |1 - P eig| for the eigenvalues "eig/i" logged by `train` (P = stability threshold / its logged "eig/threshold").
+  python -m experiments.replot zoom DIR --start S --n-steps N   # only the steps S to S + N (of the config: central flow substeps
+      are scaled), into <dir>/metrics_zoom_<S>_<S+N>.png next to the full plots
+--yscale: of the log-scale panels (the norms) and the eigenvalues "eig" (default: log for the norms and linear for "eig").
+--log-derivative: also <dir>/metrics_dlog.png: the growth per step of y_t = "tangent_norm" (full_model: y_{t+1} / y_t) and
+"d_state/i" (magic: y_t / y_{t+1}), with |1 - P eig| for the eigenvalues "eig/i" logged by `train` (P = stability threshold / its
+logged "eig/threshold").
 """
 
 import re
 from pathlib import Path
-from typing import Any
 
 import click
 import torch
 
-from main import Experiment, load_renamed
-from src.logging import grid, plot_metrics, split_panels
+from main import Experiment
+from src.logging import grid, plot_metrics
 
 
 def slice_steps(metrics: dict, steps: tuple[int, int]) -> dict:
@@ -33,69 +30,59 @@ def slice_steps(metrics: dict, steps: tuple[int, int]) -> dict:
     return out
 
 
-def replot(metrics_path: Path, name: str, yscale: str | None = None, eos: float | None = None, log_derivative: bool = False, eigs: dict | None = None,
-           smooth: bool = True, split_norms: bool = False, step_scale: int = 1, steps: tuple[int, int] | None = None):
-    """`yscale`: forces "log" / "linear" on the norms, the norm-like scalars and "eig" (None: the defaults).
-    `eos`: the stability threshold drawn in the "eig" panel (rayleigh: of the preconditioned Hessian). `eigs`: metrics with
-    {"eig/i": {"step", "value"}} drawn as |1 - P eig| in the derivative plot, with P = eos / "eig/threshold" (default: those of
-    `metrics_path`; without "eig/threshold", |1 - eig|). `split_norms`, `step_scale`: see `plot_metrics`. `steps`: only the logged
-    steps (unscaled) in this range, into <stem>_zoom_<start>_<end>*.png (the config's steps) instead of <stem>*.png"""
-    metrics = load_renamed(metrics_path)
-    all_eigs = metrics if eigs is None else eigs
+def replot(metrics_path: Path, name: str, eigs: dict, eos: float, yscale: str | None = None, log_derivative: bool = False,
+           smooth: bool = True, step_scale: int = 1, steps: tuple[int, int] | None = None):
+    """`yscale`: forces "log" / "linear" on the log-scale panels and "eig" (None: the defaults).
+    `eos`: the stability threshold, drawn in the "eig" panel if no "eig/threshold" is logged. `eigs`: the full model's metrics, whose
+    "eig/i" are drawn as |1 - P eig| in the derivative plot, with P = eos / "eig/threshold" (without it, |1 - eig|).
+    `steps`: only the logged steps (unscaled) in this range, into <stem>_zoom_<start>_<end>.png (the config's steps)"""
+    metrics = torch.load(metrics_path, weights_only=True)
     if steps is not None:
-        metrics, all_eigs = slice_steps(metrics, steps), slice_steps(all_eigs, steps)
+        metrics, eigs = slice_steps(metrics, steps), slice_steps(eigs, steps)
         metrics_path = metrics_path.with_stem(f"{metrics_path.stem}_zoom_{steps[0] // step_scale}_{steps[1] // step_scale}")
         name = f"{name}\nsteps {steps[0] // step_scale}-{steps[1] // step_scale}"
-    eigs = {k: v for k, v in all_eigs.items() if re.fullmatch(r"eig/-?\d+", k)}
-    threshold = all_eigs.get("eig/threshold")
-    scalars, norms = split_panels(metrics)
-    plot_metrics(metrics, metrics_path, name, smooth=smooth, split_norms=split_norms, step_scale=step_scale, yscale=yscale,
+    plot_metrics(metrics, metrics_path, name, smooth=smooth, step_scale=step_scale, yscale=yscale,
                  eos=eos if "eig/threshold" not in metrics else None)  # (`train` logs its threshold as a line)
-    derivs = {p: names for p, names in norms.items() if p.startswith(("tangent", "d_state"))}  # directions propagated by the training
+    derivs = [k for k in metrics if k == "tangent_norm" or k.startswith("d_state/")]  # directions propagated by the training
     if derivs and log_derivative:
+        threshold = eigs.get("eig/threshold")
+        eigs = {k: v for k, v in eigs.items() if re.fullmatch(r"eig/-?\d+", k)}
         fig, axes = grid(name, len(derivs), ncols=2, size=(10, 6))
-        for ax, (panel, names) in zip(axes, derivs.items()):
-            steps = metrics[names[0]]["step"]
-            assert all(torch.equal(metrics[k]["step"], steps) for k in names)
-            order = steps.argsort()  # MAGIC logs the steps in reverse
-            steps, y = steps[order], torch.stack([metrics[k]["value"][order] for k in names]).max(0).values  # max op norm over the tensors
-            backward = panel.startswith("d_state")  # df/ds_t is propagated backward: its growth per step is y_n / y_(n+1)
-            ratio, label = (y[:-1] / y[1:], "y_n / y_(n+1)") if backward else (y[1:] / y[:-1], "y_(n+1) / y_n")
-            ax.plot(steps[:-1].numpy(), ratio.numpy(), lw=1, color="C0", label=f"{label}, y = max op norm")
+        for ax, key in zip(axes, derivs):
+            order = metrics[key]["step"].argsort()  # MAGIC logs the steps in reverse
+            t, y = metrics[key]["step"][order], metrics[key]["value"][order]
+            backward = key.startswith("d_state")  # df/ds_t is propagated backward: its growth per step is y_t / y_(t+1)
+            ratio, label = (y[:-1] / y[1:], "y_t / y_(t+1)") if backward else (y[1:] / y[:-1], "y_(t+1) / y_t")
+            ax.plot(t[:-1].numpy(), ratio.numpy(), lw=1, color="C0", label=label)
             for i, k in enumerate(sorted(eigs, key=lambda k: int(k.split("/")[1]), reverse=True)):
                 e_steps, e = eigs[k]["step"], eigs[k]["value"]
-                if threshold is not None and eos is not None:  # P = eos / threshold at the eigenvalue's steps
+                if threshold is not None:  # P = eos / threshold at the eigenvalue's steps
                     thr = threshold["value"][torch.searchsorted(threshold["step"], e_steps).clamp(max=len(threshold["step"]) - 1)]
                     e, label = eos * e / thr, f"|1 - P {k}|"
                 else:
                     label = f"|1 - {k}|"
                 ax.plot(e_steps.numpy(), (1 - e).abs().numpy(), "o-", ms=3, lw=1, color=f"C{i + 1}", label=label)
             ax.axhline(1, color="gray", lw=0.5)
-            ax.set(title=panel, xlabel="step")
+            ax.set(title=key, xlabel="step")
             ax.legend(fontsize=7)
-        fig.savefig(metrics_path.with_name(f"{metrics_path.stem}_norms_dlog.png"), dpi=150)
-    click.echo(f"{metrics_path.parent}: scalars {list(scalars)}, norms {list(norms)}" + (f" ({metrics_path.name})" if steps else ""))
+        fig.savefig(metrics_path.with_name(f"{metrics_path.stem}_dlog.png"), dpi=150)
+    click.echo(f"{metrics_path.with_suffix('.png')}: {len(metrics)} metrics")
 
 
-def replot_experiment(exp_dir: Path, yscale: str | None, log_derivative: bool, rayleigh: bool = True, steps: tuple[int, int] | None = None):
-    """`replot` DIR/full_model, DIR/magic* and (if `rayleigh`) DIR/rayleigh; `steps` (of the config): only this range (see `replot`)"""
+def replot_experiment(exp_dir: Path, yscale: str | None, log_derivative: bool, steps: tuple[int, int] | None = None):
+    """`replot` DIR/full_model and DIR/magic; `steps` (of the config): only this range (see `replot`)"""
     exp = Experiment(exp_dir, "cpu")
-    eos = exp.init_state.stability_threshold
     eigs = torch.load(exp_dir / "full_model" / "metrics.pt", weights_only=True) if (exp_dir / "full_model" / "metrics.pt").exists() else {}
-    common = dict(yscale=yscale, log_derivative=log_derivative, step_scale=exp.substeps, steps=None if steps is None else (steps[0] * exp.substeps, steps[1] * exp.substeps))
-    plots: list[tuple[str, str, dict[str, Any]]] = [
-        ("full_model", exp.name, dict(eos=eos, smooth=exp.cfg.optimizer != "centralflow")),
-        *([("magic", f"MAGIC: df/ds_t and df/dw_t; {exp.name}", dict(eigs=eigs, smooth=False, split_norms=True))] if (exp_dir / "magic").exists() else []),
-    ]
-    if rayleigh:
-        plots.append(("rayleigh", f"rayleigh: final Hessian eigenvectors along training, MAGIC's df/ds_t; {exp.name}", dict(eigs=eigs, smooth=False)))
-    for sub, name, kwargs in plots:
+    common = dict(eigs=eigs, eos=exp.init_state.stability_threshold, yscale=yscale, log_derivative=log_derivative, step_scale=exp.substeps,
+                  steps=None if steps is None else (steps[0] * exp.substeps, steps[1] * exp.substeps))
+    for sub, name, smooth in (("full_model", exp.name, exp.cfg.optimizer not in ("centralflow", "edgeflow")),
+                              ("magic", f"MAGIC: df/ds_t and df/dw_t; {exp.name}", False)):
         if (exp_dir / sub / "metrics.pt").exists():
-            replot(exp_dir / sub / "metrics.pt", name, **common, **kwargs)
+            replot(exp_dir / sub / "metrics.pt", name, smooth=smooth, **common)
 
 
-yscale_option = click.option("--yscale", type=click.Choice(["log", "linear"]), default=None, help="of all the norm panels, the norm-like scalars and the eigenvalues (default: log norms, linear eigenvalues)")
-log_derivative_option = click.option("--log-derivative/--no-log-derivative", default=False, help="also plot the step-to-step ratio of the max tangent / df/ds_t norm, with |1 - eig|")
+yscale_option = click.option("--yscale", type=click.Choice(["log", "linear"]), default=None, help="of the norms and the eigenvalues (default: log norms, linear eigenvalues)")
+log_derivative_option = click.option("--log-derivative/--no-log-derivative", default=False, help="also plot the step-to-step ratio of the tangent / df/ds_t norm, with |1 - eig|")
 show_option = click.option("--show/--no-show", default=True, help="show the plots")
 
 
@@ -110,7 +97,7 @@ def main():
     pass
 
 
-@main.command(name="all", help="Redraw the plots of DIR/full_model, DIR/magic* and DIR/rayleigh of each DIR from their saved metrics.")
+@main.command(name="all", help="Redraw the plots of DIR/full_model and DIR/magic of each DIR from their saved metrics.")
 @click.argument("exp_dirs", type=click.Path(path_type=Path, file_okay=False), nargs=-1)
 @yscale_option
 @log_derivative_option
@@ -121,8 +108,8 @@ def replot_all(exp_dirs, yscale, log_derivative, show):
     show_plots(show)
 
 
-@main.command(help="Plot the steps from --start to --start + --n-steps (of the config) of DIR/full_model and DIR/magic* into "
-                   "<dir>/metrics_zoom_<start>_<end>[_norms...].png, next to the full plots.")
+@main.command(help="Plot the steps from --start to --start + --n-steps (of the config) of DIR/full_model and DIR/magic into "
+                   "<dir>/metrics_zoom_<start>_<end>.png, next to the full plots.")
 @click.argument("exp_dir", type=click.Path(path_type=Path, file_okay=False))
 @click.option("--start", type=int, required=True, help="first step plotted")
 @click.option("--n-steps", type=int, required=True, help="steps plotted from --start")
@@ -130,7 +117,7 @@ def replot_all(exp_dirs, yscale, log_derivative, show):
 @log_derivative_option
 @show_option
 def zoom(exp_dir, start, n_steps, yscale, log_derivative, show):
-    replot_experiment(exp_dir, yscale, log_derivative, rayleigh=False, steps=(start, start + n_steps))
+    replot_experiment(exp_dir, yscale, log_derivative, steps=(start, start + n_steps))
     show_plots(show)
 
 

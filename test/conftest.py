@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).parents[1]))
 
 @pytest.fixture(autouse=True)
 def restore_default_dtype():
-    """`Experiment` sets the default dtype from its config: undo it after each test."""
+    """Undo the `float64` fixture after each test."""
     old = torch.get_default_dtype()
     yield
     torch.set_default_dtype(old)

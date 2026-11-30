@@ -45,8 +45,9 @@ Or run the whole pipeline (including learning-rate tuning if `--lr` was not give
 `python -m experiments.sweep $DIR --kind drop --alphas 0.01,0.02,0.05 --n-train-subsets 10 --n-eval-subsets 5`.
 
 `train` and `retrain` each need only `config.json`. `magic` needs `train`, and `evaluate` needs all three. Every
-command skips work already saved in the directory and continues a killed run from its last checkpoint. `--device 8` spreads
-the work across 8 GPUs.
+command skips work already saved in the directory, and `train` and `magic` continue a killed run from its last checkpoint.
+Several `retrain` processes (e.g. one per GPU worker) can share the work: each model's directory is created when its training
+starts, and existing directories are skipped.
 
 ## What's in an experiment directory
 
@@ -54,20 +55,18 @@ the work across 8 GPUs.
 DIR/
 ├── config.json                 # dataset, model, optimizer, lr, steps (main.py new)
 ├── full_model/
-│   ├── final.pt                # the trained state
+│   ├── final.pt                # the last saved state (train continues from it until it is the trained one)
 │   ├── checkpoints/<t>.pt      # states MAGIC replays from (train --checkpoint-every)
 │   └── metrics.pt, *.png       # training logs and their plots
 ├── retrained/<kind>_<alpha>_<i>/
-│   ├── final.pt, perturbation.pt
-│   └── losses.json
+│   └── final.pt, perturbation.pt
 ├── magic/<n>_examples_<i>/
 │   └── linearization.pt        # eval indices, f, d_weights = df/dw [N]
 └── evaluation/                 # scatter plots, results.json (CCC, Spearman, TLS slope)
 ```
 
 Steps are counted in **optimizer steps**. Edge flow and central flow take `SUBSTEPS = 4` optimizer steps per config step,
-so a central-flow run with `--n-steps 1000` has checkpoints numbered up to 4000. `main.py prune DIR` deletes the saved
-states (`*.pt`) and keeps the logs, the influence scores and the cached losses.
+so a central-flow run with `--n-steps 1000` has checkpoints numbered up to 4000.
 
 ## Optimizers
 
@@ -76,7 +75,7 @@ vector-Jacobian product for MAGIC:
 
 | name | what it is |
 |---|---|
-| `sgd`, `momentum`, `adam` | the usual first-order optimizers (full batch when `--batch-size` ≥ `--n-train`). They can train many retrained models at once with `vmap`. |
+| `sgd`, `momentum`, `adam` | the usual first-order optimizers (full batch when `--batch-size` ≥ `--n-train`) |
 | `heun` | Heun's method (2-stage Runge–Kutta) on gradient flow |
 | `sharpness` | GD with step size $\eta \cdot 2 / \text{sharpness}$ |
 | `newton` | damped Newton, $(H + \text{shift}\, I)^{-1}$ times the gradient |
@@ -87,14 +86,14 @@ vector-Jacobian product for MAGIC:
 
 | file | contents |
 |---|---|
-| [main.py](main.py) | the CLI (`new`, `train`, `retrain`, `magic`, `prune`) and `Experiment`, which builds everything from `config.json` |
-| [src/magic.py](src/magic.py) | `Magic`: the training loop, checkpoint replay, and the backward pass; `TrainLog`: training with logging, checkpoints and resume |
+| [main.py](main.py) | the CLI (`new`, `train`, `retrain`, `magic`) and `Experiment`, which builds everything from `config.json` |
+| [src/magic.py](src/magic.py) | `Magic`: the training loop, checkpoint replay, and the backward pass; `TrainLog`: training with logging |
 | [src/objective.py](src/objective.py) | the loss as a function of the params; Hessian-vector products; eval-set gradients |
 | [src/optimizers.py](src/optimizers.py) | `OptimState` and the first-order optimizers (incl. `EdgeFlowState`: Hessian-vector products by finite differences of gradients), the learning-rate schedule |
 | [src/second_order.py](src/second_order.py) | optimizers that use Hessians: `SharpnessState`, `NewtonState`, `CentralFlowState` |
 | [src/lobpcg.py](src/lobpcg.py), [src/minres.py](src/minres.py), [src/sdcp.py](src/sdcp.py) | eigensolver, linear solver, and the small dense complementarity solver (with its implicit derivative) |
 | [src/models.py](src/models.py), [src/data.py](src/data.py) | μP models (MLP, CNN/ResNet, ViT); datasets (MNIST, CIFAR-10, a synthetic majority task), subsets and loaders |
-| [experiments/](experiments/) | scripts that run on experiment directories: `evaluate`, `sweep`, `tune_lr`, `centralflow_vs_gd`, `edgeflow_vs_gd`, `drift`, `eig_tol`, `replot`, … |
+| [experiments/](experiments/) | scripts that run on experiment directories: `evaluate`, `sweep`, `tune_lr`, `flows_vs_gd`, `drift`, `eig_tol`, `replot`, … |
 
 ## Tests
 

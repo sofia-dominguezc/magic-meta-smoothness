@@ -21,11 +21,10 @@ import torch
 from torch import Tensor
 
 from experiments.lr_sweep import load_config
-from experiments.tune_lr import Metrics, d_state_totals, plot_runs
+from experiments.tune_lr import Metrics, plot_runs
 from main import Experiment
-from src.logging import Logger, fig_title
-from src.logging import total_l2
-from src.magic import backprop_logged, to_device
+from src.logging import Logger, fig_title, l2_norm
+from src.magic import to_device
 from src.optimizers import OptimState
 
 
@@ -43,7 +42,9 @@ def saved_state(exp: Experiment, step: int) -> OptimState:
     """The state of the full model's training at the optimizer step `step` (final.pt, a checkpoint or the start state)"""
     first, n_steps = exp.steps
     if step == first + n_steps:
-        return exp.load_state(exp.dir / "full_model" / "final.pt")
+        saved = torch.load(exp.dir / "full_model" / "final.pt", weights_only=True)
+        assert saved["step"] == step, f"{exp.dir}: training stopped at step {saved['step']}"
+        return exp.build_state(saved["state"])
     if step == first:
         return exp.start_state
     checkpoints = exp.checkpoints()
@@ -61,11 +62,17 @@ def backprop_run(run_dir: Path, out_dir: Path, start: int, end: int, n_test: int
     end_state = saved_state(exp, t_end)
     f, f_grads = exp.objective.eval_grads(to_device(end_state.params, exp.device), [eval_set])
     d_state = end_state.cotangent(f_grads)
-    logger = Logger(f"backprop {t_end} -> {t_start}; {exp.name}", smooth=False, lags=(), step_scale=exp.substeps)
-    logger.log(t_end, **{"f/0": f[0], "d_state/0": total_l2(d_state, 1)[0]})
-    backprop_logged(exp.magic, saved_state(exp, t_start), d_state, [eval_set], logger, n_steps=t_end - t_start, start=t_start, passes=passes)
+    logger = Logger(f"backprop {t_end} -> {t_start}; {exp.name}", smooth=False, step_scale=exp.substeps)
+    logger.log(t_end, **{"f/0": f[0], "d_state/0": l2_norm(d[0] for d in d_state)})
+    exp.magic.backprop(saved_state(exp, t_start), d_state, n_steps=t_end - t_start, start=t_start, passes=passes, log=logger, eval_sets=[eval_set])
     out_dir.mkdir(parents=True, exist_ok=True)
     logger.finish(out_dir / "metrics.pt")
+
+
+def ordered(metric: dict[str, Tensor]) -> tuple[Tensor, Tensor]:
+    """(steps, values) of a logged metric in step order (MAGIC logs the steps in reverse)"""
+    order = metric["step"].argsort()
+    return metric["step"][order], metric["value"][order]
 
 
 def growth(steps: Tensor, values: Tensor) -> tuple[float, int | None]:
@@ -79,10 +86,7 @@ def growth(steps: Tensor, values: Tensor) -> tuple[float, int | None]:
 
 def curves(metrics: Metrics, t_end: int) -> Metrics:
     """The plotted curves of a backward, against t - end"""
-    steps, d_state = d_state_totals(metrics)
-    d_weights = metrics["d_weights/0"]
-    order = d_weights["step"].argsort()
-    w_steps, w_values = d_weights["step"][order], d_weights["value"][order]
+    (steps, d_state), (w_steps, w_values) = (ordered(metrics[name]) for name in ("d_state/0", "d_weights/0"))
     return {
         "f(s_t)": {"step": metrics["f/0"]["step"] - t_end, "value": metrics["f/0"]["value"]},
         "|df/ds_t|": {"step": steps - t_end, "value": d_state},
@@ -149,7 +153,7 @@ def main(exp_dir: Path, lrs: str | None, start: int, end: int, n_test: int, subs
             if not path.exists():
                 continue
             metrics = torch.load(path, weights_only=True)
-            steps, d_state = d_state_totals(metrics)
+            steps, d_state = ordered(metrics["d_state/0"])
             d_weights = metrics["d_weights/0"]
             (state_growth, overflow), (weights_growth, _) = growth(steps, d_state), growth(d_weights["step"], d_weights["value"])
             t_end = int(steps.max())

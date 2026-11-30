@@ -119,9 +119,9 @@ def test_newton_state(float64):
     rhs = torch.cat([(g + 0.01 * p).detach().flatten() for p, g in dict_zip(s.params, grads).values()])
     new = s._update(0, grads)
     min_eig = torch.linalg.eigvalsh(H)[0]
-    assert min_eig < 0 and state._shift(new.stats["min_eig"]) > state.damping  # the shift is active: the Rayleigh term of `vjp` is tested
-    torch.testing.assert_close(new.stats["min_eig"], min_eig, rtol=0.1, atol=0)  # (LOBPCG rtol, from a random start)
-    x = torch.linalg.solve(H + state._shift(new.stats["min_eig"]) * torch.eye(len(rhs)), rhs)
+    assert min_eig < 0 and state._shift(new.stats["eig/-1"]) > state.damping  # the shift is active: the Rayleigh term of `vjp` is tested
+    torch.testing.assert_close(new.stats["eig/-1"], min_eig, rtol=0.1, atol=0)  # (LOBPCG rtol, from a random start)
+    x = torch.linalg.solve(H + state._shift(new.stats["eig/-1"]) * torch.eye(len(rhs)), rhs)
     torch.testing.assert_close(torch.cat([(p - n).flatten() for p, n in dict_zip(s.params, new.params).values()]), x, rtol=1e-7, atol=1e-9)
     torch.testing.assert_close(torch.cat([v.flatten() for v in new.newton.values()]), x, rtol=1e-7, atol=1e-9)
     assert 0 < new.stats["newton_iters"] < len(rhs) and new.stats["residual"] <= 1e-10 * rhs.norm()

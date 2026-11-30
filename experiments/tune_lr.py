@@ -3,11 +3,11 @@ Train with several learning rates, pick the lowest final test loss and save it t
   python -m experiments.tune_lr DIR [--lrs 0.01,0.02,...] [--steps n | n1,n2,... (one per lr)] [--magic] [--device cpu] [--no-show]
 
 Saves DIR/lr_tuning.json, the logged curves of every run (DIR/lr_tuning_runs.pt: {"train": {lr: Logger.metrics()}, "magic": ...}) and the plots, one line per lr in each panel:
-- DIR/lr_tuning_curves.png: the training logs (loss, metrics, test loss / metrics, total norms of the params and grads);
+- DIR/lr_tuning_curves.png: the training logs (loss, metrics, test loss / metrics, norms of the params and grads);
   DIR/lr_tuning_curves_flow.png (--flow-time): the same against the gradient flow time lr * step
-- DIR/lr_tuning_magic.png (--magic): MAGIC on one test subset per lr: the total L2 norms of df/ds_t per state group and |df/dw_t|
-- DIR/lr_tuning.png: the min test loss and max test acc over the training and the step of the latter (of the model and, with --ema-gamma / --ema-decay, its
-  EMAs) vs lr and, with --magic, the explosion rate max_t |df/ds_t| / |df/ds_T| of the backward (over its finite steps: a run
+- DIR/lr_tuning_magic.png (--magic): MAGIC on one test subset per lr: f(s_t), |df/ds_t| and |df/dw_t|
+- DIR/lr_tuning.png: the min test loss and max test acc over the training and the step of the latter (of the model and, with --ema-decay, its
+  EMA) vs lr and, with --magic, the explosion rate max_t |df/ds_t| / |df/ds_T| of the backward (over its finite steps: a run
   whose |df/ds_t| overflowed is marked, and its step saved as "overflow_step")
 """
 
@@ -25,7 +25,7 @@ from torch import Tensor
 from tqdm import tqdm
 
 from main import Experiment
-from src.magic import TrainLog, backprop_logged, to_device
+from src.magic import TrainLog, to_device
 from src.logging import Logger, ema_smooth, fig_title
 
 Metrics = dict[str, dict[str, Tensor]]  # Logger.metrics()
@@ -68,30 +68,22 @@ def plot_runs(runs: dict[float, Metrics], names: list[str], title: str, path: Pa
     fig.savefig(path, dpi=150)
 
 
-def d_state_totals(metrics: Metrics) -> tuple[Tensor, Tensor]:
-    """|df/ds_t| at each logged step t, in order: (steps [n], "d_state/0" [n]; runs before 2026-11-21 logged it per state group,
-    "d_state/<group>/0": the sqrt of the sum of their squares)"""
-    groups = [m for name, m in metrics.items() if name.startswith("d_state/") and name.endswith("/0")]
-    order = groups[0]["step"].argsort()
-    return groups[0]["step"][order], torch.stack([m["value"][order] for m in groups]).pow(2).sum(0).sqrt()
-
-
 def explosion(metrics: Metrics) -> tuple[float, int | None]:
     """(the explosion rate max_t |df/ds_t| / |df/ds_{T-1}| of a MAGIC backward over its finite steps, the last step t at which
     |df/ds_t| overflowed (None if it never did))"""
-    steps, totals = d_state_totals(metrics)
-    finite = totals.isfinite()
+    steps, norms = metrics["d_state/0"]["step"], metrics["d_state/0"]["value"]  # (in reverse step order)
+    finite = norms.isfinite()
     overflow = None if finite.all() else int(steps[~finite].max())
-    return (totals[finite].max() / totals[-1]).item(), overflow
+    return (norms[finite].max() / norms[0]).item(), overflow
 
 
 def tune_lr(
     exp_dir: Path, lrs: list[float], steps: int | list[int] | None = None, device: str = "cpu", compile: bool = False, show: bool = True,
-    magic: bool = False, n_test: int = 1, ema_gamma: float | None = None, ema_decay: float | None = None,
+    magic: bool = False, n_test: int = 1, ema_decay: float = 0.9,
     eval_every: int | None = None, full_test: bool = False, flow_time: bool = False,
 ) -> float:
     """`steps`: of every run, or one per lr; `full_test`: every test eval on the whole test set (default: 1000 random examples,
-    the whole set at the last step). The test acc of each run is the max over its evals, of the final model and the EMAs."""
+    the whole set at the last step). The test acc of each run is the max over its evals, of the model and its EMA (`ema_decay`, 0: none)."""
     exp = Experiment(exp_dir, device, compile)
     config_lr = exp.cfg.lr
     exp = replace(exp, cfg=replace(exp.cfg, lr=lrs[0]))  # the config may have no lr yet
@@ -99,8 +91,7 @@ def tune_lr(
     steps_per_lr = [n * exp.substeps for n in (steps if isinstance(steps, list) else [steps] * len(lrs))]
     assert len(steps_per_lr) == len(lrs), f"{len(steps_per_lr)} step counts for {len(lrs)} lrs"
     all_test = torch.arange(len(exp.test_ds))
-    acc_models = {"": "model", **({"/ema": f"EMA (gamma {ema_gamma:g})"} if ema_gamma is not None else {}),
-                  **({"/ema_short": f"EMA (decay {ema_decay:g})"} if ema_decay is not None else {})}  # "test_acc<suffix>" -> label
+    acc_models = {"": "model", **({"/ema": f"EMA (decay {ema_decay:g})"} if ema_decay else {})}  # "test_acc<suffix>" -> label
     losses, explosions, overflows = [], [], []
     max_accs: dict[str, list[float]] = {suffix: [] for suffix in acc_models}
     max_acc_steps: dict[str, list[int]] = {suffix: [] for suffix in acc_models}
@@ -109,9 +100,9 @@ def tune_lr(
     magic_runs: dict[float, Metrics] = {}
     for lr, steps in zip(tqdm(lrs, desc="learning rates"), steps_per_lr):
         init_state = replace(exp.init_state, lr=replace(exp.init_state.lr, lr=lr))
-        logger = Logger(f"lr {lr:g}", smooth=False, total_norms=True, step_scale=exp.substeps)
+        logger = Logger(f"lr {lr:g}", smooth=False, step_scale=exp.substeps)
         train_log = TrainLog(magic=exp.magic, logger=logger, test_loader=exp.test_loader, eval_every=eval_every or max(1, steps // 20),
-                             n_test=None if full_test else min(len(all_test), 1000), ema_gamma=ema_gamma, ema_decay=ema_decay)
+                             n_test=None if full_test else min(len(all_test), 1000), ema_decay=ema_decay)
         final = train_log.train(init_state, n_steps=steps)
         train_runs[lr] = logger.metrics()
         loss, metrics = exp.objective.eval_loss({k: p.to(device) for k, p in final.params.items()}, exp.test_loader.iter_batches(all_test))
@@ -127,7 +118,7 @@ def tune_lr(
             logger = Logger(f"MAGIC lr {lr:g}", smooth=False, step_scale=exp.substeps)
             eval_set = exp.test_ds.examples(exp.test_ds.subset(n_test, index=0))
             d_state = final.cotangent(exp.objective.eval_grads(to_device(final.params, device), [eval_set])[1])
-            backprop_logged(exp.magic, init_state, d_state, [eval_set], logger, n_steps=steps)
+            exp.magic.backprop(init_state, d_state, n_steps=steps, log=logger, eval_sets=[eval_set])
             magic_runs[lr] = logger.metrics()
             rate, overflow = explosion(magic_runs[lr])
             explosions.append(rate)
@@ -140,7 +131,7 @@ def tune_lr(
         (exp_dir / "config.json").write_text(json.dumps(asdict(replace(exp.cfg, lr=best)), indent=2))
     else:
         click.echo(f"best lr: {best:g} (config keeps lr {config_lr:g})")
-    summary = {"steps": steps_per_lr, "lrs": lrs, "test_loss": losses, "best": best, "ema_gamma": ema_gamma, "ema_decay": ema_decay,
+    summary = {"steps": steps_per_lr, "lrs": lrs, "test_loss": losses, "best": best, "ema_decay": ema_decay,
                **{f"max_test_acc{suffix.replace('/', '_')}": values for suffix, values in max_accs.items()},
                **{f"max_test_acc_step{suffix.replace('/', '_')}": values for suffix, values in max_acc_steps.items()},
                **{f"min_test_loss{suffix.replace('/', '_')}": values for suffix, values in min_losses.items()}}
@@ -151,9 +142,9 @@ def tune_lr(
 
     steps_label = f"{steps_per_lr[0]} steps" if len(set(steps_per_lr)) == 1 else f"{min(steps_per_lr)}-{max(steps_per_lr)} steps"
     title = f"{exp.cfg.model} on {exp.cfg.dataset}, {exp.cfg.optimizer}, {steps_label}"
-    norm_names = {"params", "grads"}
+    norm_names = {"param_norm", "grad_norm"}
     names = [n for n in dict.fromkeys(n for m in train_runs.values() for n in m)
-             if n not in ("lr", "gpu_gb", "gpu_util") and ("/ema" not in n or n.startswith(("test_loss/", "test_acc/")))]
+             if n not in ("lr", "gpu_gb", "gpu_util", "test_margin/ema")]
     names.sort(key=lambda n: (n in norm_names, n.startswith("test_")))  # train metrics, test metrics, norms (stable)
     plot_runs(train_runs, names, title, exp_dir / "lr_tuning_curves.png", log_names=norm_names)
     if flow_time:
@@ -183,8 +174,8 @@ def plot_summary(lrs: list[float], min_losses: dict[str, list[float]], max_accs:
         ax.plot(lrs, values, "o-", label=acc_models[""])
         per_model = {"min test loss": min_losses, "max test acc": max_accs, "step of the max test acc": max_acc_steps}.get(name)
         if per_model is not None and len(acc_models) > 1:
-            for (suffix, label), marker in zip(list(acc_models.items())[1:], ("s--", "^:")):
-                ax.plot(lrs, per_model[suffix], marker, label=label)
+            for suffix, label in list(acc_models.items())[1:]:
+                ax.plot(lrs, per_model[suffix], "s--", label=label)
             ax.legend(fontsize=7, frameon=False)
         if name.startswith("explosion") and any(t is not None for t in overflows):
             overflowed = [(lr, rate) for lr, rate, t in zip(lrs, values, overflows) if t is not None]
@@ -205,20 +196,19 @@ def plot_summary(lrs: list[float], min_losses: dict[str, list[float]], max_accs:
 @click.option("--steps", type=str, default=None, help="train this many steps, or a comma-separated count per lr (default: n_steps)")
 @click.option("--magic/--no-magic", default=False, help="also run MAGIC on one test subset per lr (norms of df/ds_t, explosion rate)")
 @click.option("--n-test", type=int, default=1, show_default=True, help="test examples of the MAGIC eval subset")
-@click.option("--ema-gamma", type=float, default=None, help="also report the final test acc of the power-function EMA of the params with this exponent (see main.py train --ema-gamma)")
-@click.option("--ema-decay", type=float, default=None, help="also report the max test acc of the short-term EMA of the params with this decay (see main.py train --ema-decay)")
+@click.option("--ema-decay", type=float, default=0.9, show_default=True, help="also report the max test acc of the EMA of the params with this decay (0: don't)")
 @click.option("--eval-every", type=int, default=None, help="log the test loss every this many steps (default: steps / 20)")
 @click.option("--full-test/--no-full-test", default=False, help="every test eval on the whole test set (default: 1000 random examples, the whole set at the last step)")
 @click.option("--flow-time/--no-flow-time", default=False, help="also plot the curves against the gradient flow time lr * step (lr_tuning_curves_flow.png)")
 @click.option("--device", type=str, default="cpu", show_default=True)
 @click.option("--compile/--no-compile", default=False, help="torch.compile the training passes")
 @click.option("--show/--no-show", default=True, help="show the plot")
-def main(exp_dir, lrs, steps, magic, n_test, ema_gamma, ema_decay, eval_every, full_test, flow_time, device, compile, show):
+def main(exp_dir, lrs, steps, magic, n_test, ema_decay, eval_every, full_test, flow_time, device, compile, show):
     if steps is not None:
         steps = [int(n) for n in steps.split(",")]
         steps = steps[0] if len(steps) == 1 else steps
     tune_lr(exp_dir, [float(v) for v in lrs.split(",")], steps, device, compile, show, magic=magic, n_test=n_test,
-            ema_gamma=ema_gamma, ema_decay=ema_decay, eval_every=eval_every, full_test=full_test, flow_time=flow_time)
+            ema_decay=ema_decay, eval_every=eval_every, full_test=full_test, flow_time=flow_time)
 
 
 if __name__ == "__main__":

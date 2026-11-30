@@ -6,13 +6,13 @@ import torch
 from torch.func import functional_call
 
 from src.data import Dataset, Loader, Majority
-from src.objective import cross_entropy, hvp_from_grads, Objective
+from src.objective import cross_entropy, Objective
 from src.lobpcg import hessian_eigs
-from src.magic import Magic, TrainLog, backprop_logged
+from src.magic import Magic, TrainLog
 from src.models import MLP, Linear, ResNet, SimpleCNN, ViT
 from src.optimizers import AdamState, EdgeFlowState, HeunState, LRSchedule, NoisySGDState, SGDMomentumState, SGDState
 from src.second_order import CentralFlowState, NewtonState, SharpnessState
-from src.logging import Logger, scaled_l2
+from src.logging import Logger, l2_norm
 
 
 def setup(optimizer: str, **kwargs):
@@ -24,7 +24,7 @@ def setup(optimizer: str, **kwargs):
     if optimizer == "sgd":
         state = SGDState(params=params, lr=LRSchedule(0.1), wd=0.01)
     elif optimizer == "momentum":
-        state = SGDMomentumState(params=params, lr=LRSchedule(0.1), wd=0.01, momentum=0.9)
+        state = SGDMomentumState(params=params, lr=LRSchedule(0.1), wd=0.01)
     elif optimizer == "heun":
         state = HeunState(params=params, lr=LRSchedule(0.1), wd=0.01, eps=0.5)
     elif optimizer == "noisysgd":
@@ -116,21 +116,6 @@ def test_centralflow_magic_matches_finite_differences(float64, monkeypatch):
     torch.testing.assert_close(d_weights @ direction, finite_diff, rtol=1e-4, atol=0)
 
 
-def test_centralflow_helper_devices_match_one(float64):
-    """A central flow step with helper devices (the pairs of critical eigenvectors dealt among the loss graphs) gives the
-    state of the step on one device."""
-    magic, _, _, state = setup("centralflow")
-    X, Y, _ = magic.loader.get_batch(0)
-    sharpness = hessian_eigs(magic.objective.hvp_fn(state.params, X, Y), state.eigvecs, rtol=1e-8)[0][0]
-    state = replace(state, lr=LRSchedule(6 / sharpness.item())).apply(lambda p: p.detach().requires_grad_())
-    forward_fn = partial(magic.objective.forward, X=X, Y=Y)
-    steps = [replace(state, devices=devices).step(0, forward_fn)[0] for devices in ((), ("cpu", "cpu"))]
-    assert int(steps[0].stats["n_critical"]) >= 3
-    for one_device, helped in zip(steps, steps[1:]):
-        for name in ("params", "curvatures", "curvature_grads"):
-            torch.testing.assert_close(getattr(one_device, name), getattr(helped, name), rtol=1e-10, atol=1e-12)
-
-
 def test_centralflow_stateful_step_matches_func(float64, monkeypatch):
     """A central flow step with the third derivatives by stateful autograd gives the state of the torch.func one."""
     magic, _, _, state = setup("centralflow")
@@ -144,41 +129,6 @@ def test_centralflow_stateful_step_matches_func(float64, monkeypatch):
     assert int(func.stats["n_critical"]) >= 3
     for name in ("params", "curvatures", "curvature_grads"):
         torch.testing.assert_close(getattr(func, name), getattr(stateful, name), rtol=1e-10, atol=1e-12)
-
-
-@pytest.mark.parametrize("optimizer", ["sgd", "momentum", "adam", "noisysgd"])
-def test_train_batched_matches_single(optimizer, float64):
-    """Training R weightings at once (vmap) gives the same states as training them one by one."""
-    magic, train_ds, _, state = setup(optimizer)
-    weights = 1 + 0.5 * torch.randn(3, len(train_ds), generator=torch.Generator().manual_seed(0))
-    def train(weights):  # -> (final, checkpoints every 2 steps)
-        states = [s.apply(lambda t: t.clone()) for _, s, _ in magic.train.trace(state, n_steps=5, weights=weights)]
-        return states.pop(), states[::2]
-
-    batched, ckpts = train(weights)
-    assert len(ckpts) == 3 and all(t.shape[0] == 3 for t in batched)
-    for r in range(3):
-        single, single_ckpts = train(weights[r])
-        for a, b in zip([single, *single_ckpts], [batched, *ckpts]):
-            for x, y in zip(a, b):
-                torch.testing.assert_close(x, y[r])
-
-
-@pytest.mark.parametrize("optimizer", ["sgd", "momentum", "adam", "noisysgd"])
-def test_magic_batched_matches_single(optimizer, float64):
-    """MAGIC through R models trained at once (a batched state, vmapped) = through each one alone."""
-    magic, _, test_loader, state = setup(optimizer)
-    eval_sets = [test_loader.dataset.examples(idx) for idx in (torch.arange(10), torch.arange(20, 50))]
-    gen = torch.Generator().manual_seed(0)
-    perturbed = {k: p + 0.1 * torch.randn(p.shape, generator=gen, dtype=p.dtype) for k, p in state.params.items()}
-    states = [state, replace(state, params=perturbed)]  # two inits
-    batched = state.unflatten([torch.stack(tensors) for tensors in zip(*states)])
-    outputs, d_weights = backprop(magic, batched, 5, eval_sets)
-    assert outputs.shape == (2, 2) and d_weights.shape[:2] == (2, 2)
-    for r, single in enumerate(states):
-        single_outputs, single_d_weights = backprop(magic, single, 5, eval_sets)
-        torch.testing.assert_close(outputs[:, r], single_outputs)
-        torch.testing.assert_close(d_weights[:, r], single_d_weights)
 
 
 @pytest.mark.parametrize("optimizer", ["momentum", "adam"])
@@ -206,60 +156,43 @@ def test_lr_schedule(optimizer, float64):
     torch.testing.assert_close(d_weights[0], torch.autograd.grad(f, w)[0])
 
 
-def test_train_yields_grads_and_graph(float64):
-    """`train.trace` yields (t, s_t, g_t) with g_t the gradient of batch t at s_t (None at the end); with `create_graph`,
-    HVPs from it match `hvp_fn` on the batch and backward AD through the step gives (I - lr (H + wd))^T v = the SGD tangent."""
+def test_train_yields_grads(float64):
+    """`train.trace` yields (t, s_t, g_t) with g_t the gradient of batch t at s_t (None at the end), all detached."""
     magic, _, _, state = setup("sgd")
-    for t, s, grads in magic.train.trace(state, n_steps=2, create_graph=True):
+    for t, s, grads in magic.train.trace(state, n_steps=2):
+        assert not any(p.requires_grad for p in s.params.values())
         if grads is None:
             assert t == 2
             continue
         X, Y, _ = magic.loader.get_batch(t)
-        assert all(p.requires_grad and p.is_leaf for p in s.params.values())
-        expected = torch.autograd.grad(cross_entropy(functional_call(magic.objective.model, s.params, (X,)), Y).mean(), s.params)
+        params = {k: p.clone().requires_grad_() for k, p in s.params.items()}
+        expected = torch.autograd.grad(cross_entropy(functional_call(magic.objective.model, params, (X,)), Y).mean(), params)
         torch.testing.assert_close(grads, expected)
-        V = {k: torch.randn(2, *p.shape) for k, p in s.params.items()}
-        torch.testing.assert_close(hvp_from_grads(grads, s.params)(V), magic.objective.hvp_fn(s.params, X, Y)(V))
-        v = {k: V_k[0] for k, V_k in V.items()}
-        new = s._update(t, grads)
-        jtv = torch.autograd.grad(list(new), list(s), list(v.values()), retain_graph=True)
-        Hv = hvp_from_grads(grads, s.params)({k: V_k[:1] for k, V_k in V.items()})
-        lr, wd = s.lr(t), s.wd
-        for a, (k, v_k) in zip(jtv, v.items()):
-            torch.testing.assert_close(a, v_k - lr * (Hv[k][0] + wd * v_k))
-    for _, s, _ in magic.train.trace(state, n_steps=2):
-        assert not any(p.requires_grad for p in s.params.values())
 
 
 @pytest.mark.parametrize("optimizer", ["sgd", "momentum", "adam"])  # (not the second-order steps: duals through LOBPCG / MINRES are slow)
 def test_tangent_matches_finite_differences(float64, optimizer):
-    """The tangent logged by `TrainLog` (forward-mode AD through the loss gradient and the step, for any optimizer) has the norms of
-    (s_t(s_0 + eps v) - s_t(s_0 - eps v)) / 2 eps, for all the state groups; with the eigenvalues and curvatures logged too."""
+    """The tangent logged by `TrainLog` (forward-mode AD through the loss gradient and the step, for any optimizer) has the norm of
+    (s_t(s_0 + eps v) - s_t(s_0 - eps v)) / 2 eps, over all the state groups; with the eigenvalues and curvatures logged too."""
     magic, _, test_loader, state = setup(optimizer)
     if optimizer == "adam":  # a positive second moment: the finite differences perturb it in both directions (sqrt)
         state = replace(state, second_moment={k: torch.full_like(p, 1e-2) for k, p in state.params.items()})
-    n_steps, eps = 6, 1e-6  # eigenvalues at steps 2 and 4
-    logger = Logger(name="test", flush_every=10**9)
+    n_steps, eps = 6, 1e-6  # eigenvalues at steps 0, 2 and 4
+    logger = Logger(name="test")
     train_log = TrainLog(magic=magic, logger=logger, test_loader=test_loader, tangent=True, n_top_eigs=2, eig_every=2, curvature=True, eval_every=0)
     train_log.train(state, n_steps=n_steps)
     g = torch.Generator().manual_seed(0)  # the same v as `TrainLog`
-    v = state.apply(lambda s: torch.randn(s.shape, generator=g, dtype=torch.float32).to(s.dtype))
-    v = v.apply(lambda s: s / scaled_l2(s))
+    v = [torch.randn(s.shape, generator=g, dtype=torch.float32).to(s.dtype) for s in state]
+    v = [x / l2_norm(v) for x in v]
 
     def trajectory(sign):
-        it = iter(v)
-        return [s for _, s, _ in magic.train.trace(state.unflatten([s + sign * eps * next(it) for s in state]), n_steps=n_steps, pbar=False)]
+        return [s for _, s, _ in magic.train.trace(state.unflatten([s + sign * eps * x for s, x in zip(state, v)]), n_steps=n_steps, pbar=False)]
 
-    ref = Logger(name="ref", flush_every=10**9)
-    for t, (a, b) in enumerate(zip(trajectory(1), trajectory(-1))):
-        ref.log_norms(t, "tangent", a.unflatten([(x - y) / (2 * eps) for x, y in zip(a, b)]))
-    logger.flush(), ref.flush()
-    keys = [k for k in logger._history if k.startswith("tangent/")]
-    assert len(keys) == len([k for k in ref._history if k.startswith("tangent/")]) == len(list(state)) and all(len(logger._history[k][0][0]) == n_steps + 1 for k in keys)
-    for k in keys:
-        torch.testing.assert_close(logger._history[k][0][1], ref._history[k][0][1], rtol=1e-5, atol=1e-8)
+    expected = torch.stack([l2_norm((x - y) / (2 * eps) for x, y in zip(a, b)) for a, b in zip(trajectory(1), trajectory(-1))])
+    logged = logger.metrics()
+    torch.testing.assert_close(logged["tangent_norm"]["value"], expected, rtol=1e-5, atol=1e-8)
     for k in ("eig/1", "eig/2", "grad_hess/Hv", "grad_hess/vHv", "tangent_hess/Hv", "tangent_hess/vHv"):
-        assert k in logger._history and torch.isfinite(logger._history[k][0][1]).all(), k
+        assert torch.isfinite(logged[k]["value"]).all(), k
 
 
 def test_magic_does_not_modify_init_state():
@@ -357,7 +290,7 @@ def test_dataset_take():
 
 def test_momentum_matches_torch_optim():
     params = {"a": torch.randn(5), "b": torch.randn(3, 2)}
-    state = SGDMomentumState(params=params, lr=LRSchedule(0.1), wd=0.01, momentum=0.9)
+    state = SGDMomentumState(params=params, lr=LRSchedule(0.1), wd=0.01)
     torch_params = [p.clone().requires_grad_() for p in params.values()]
     opt = torch.optim.SGD(torch_params, lr=0.1, weight_decay=0.01, momentum=0.9)
     for t in range(3):
@@ -387,9 +320,10 @@ def test_heun_matches_small_sgd_steps(float64):
     assert (heun - flow).norm() < 0.1 * (sgd - flow).norm()
 
 
-def test_adam_matches_torch_optim():
+def test_adam_matches_torch_optim(monkeypatch):
+    monkeypatch.setattr(AdamState, "BETAS", (0.8, 0.99))
     params = {"a": torch.randn(5), "b": torch.randn(3, 2)}
-    state = AdamState(params=params, lr=LRSchedule(0.1), wd=0.01, betas=(0.8, 0.99))
+    state = AdamState(params=params, lr=LRSchedule(0.1), wd=0.01)
     torch_params = [p.clone().requires_grad_() for p in params.values()]
     groups = [{"params": [p], "lr": 0.1 * p.numel() ** -0.5} for p in torch_params]  # the muP lrs
     opt = torch.optim.Adam(groups, weight_decay=0.01, betas=(0.8, 0.99))
@@ -429,16 +363,14 @@ def test_models_support_logging_and_magic(model_cls, kwargs, tmp_path):
     eval_sets = [test_loader.dataset.examples(torch.arange(8))]
     final = magic.train(state, n_steps=3)
     d_state = final.cotangent(magic.objective.eval_grads(final.params, eval_sets)[1])
-    _, d_weights = backprop_logged(magic, state, d_state, eval_sets, logger, n_steps=3)
-    for t, _, d_state, d_batch_weights in magic.backprop.trace(state, d_state, n_steps=3):
-        assert d_batch_weights.shape == (1, 4)
+    _, d_weights = magic.backprop(state, d_state, n_steps=3, log=logger, eval_sets=eval_sets)
     logger.finish(tmp_path / "metrics.pt")
     metrics = torch.load(tmp_path / "metrics.pt", weights_only=True)
     assert all(torch.isfinite(m["value"]).all() for m in metrics.values())
-    assert {"loss", "acc", "eig/1", "eig/2", "test_loss", "test_acc", "params/out.weight",
-            "grads/out.bias", "tangent/params/out.weight", "d_state/0", "d_weights/0"} <= set(metrics)
+    assert {"loss", "acc", "eig/1", "eig/2", "test_loss", "test_acc", "param_norm", "grad_norm", "tangent_norm",
+            "f/0", "d_state/0", "d_weights/0"} <= set(metrics)
     assert d_weights.shape == (1, len(train_ds)) and torch.isfinite(d_weights).all() and (d_weights != 0).any()
-    assert (tmp_path / "metrics.png").exists() and (tmp_path / "metrics_norms.png").exists()
+    assert (tmp_path / "metrics.png").exists()
 
 
 def test_mu_linear_init():
