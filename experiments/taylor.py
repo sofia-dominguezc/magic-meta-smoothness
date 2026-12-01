@@ -1,6 +1,6 @@
 """
 
-Compare the Taylor expansion of one perturbed training (src/taylor.py, poly-tensors) with its actual retraining:
+Compare the Taylor expansion of one perturbed training (`TaylorMode` in src/magic.py, poly-tensors) with its actual retraining:
   python -m experiments.taylor DIR [--order 3] [--kind randn] [--alpha 0.05] [--index 0] [--step T] [--checkpoint-every N] [--no-show]
 
 The perturbed model trains with the weights 1 + eps * (w - 1), w = the perturbation (kind, alpha, index) of `main.py retrain`:
@@ -30,10 +30,9 @@ from torch import Tensor
 from experiments.evaluate import agreement_metrics
 from main import Experiment
 from src.logging import fig_title
-from src.magic import Stepper, to_device
+from src.magic import Stepper, TaylorMode, to_device
 from src.optimizers import EdgeFlowState, OptimState
 from src.second_order import SecondOrderState
-from src.taylor import TaylorMode, taylor_losses
 
 
 def train_saving(exp: Experiment, out_dir: Path, weights: Tensor, stepper: Stepper, steps: list[int]):
@@ -109,7 +108,7 @@ def taylor(
     retrained = to_device(exp.load_state(run_dir / "retrained" / f"{step}.pt").params, exp.device)
 
     eval_examples = torch.cat([exp.test_ds.subset(n_test, index=i) for i in range(n_subsets)])
-    loss_coeffs = taylor_losses(exp.objective, state, [state.unflatten(c) for c in saved_coeffs], exp.test_loader.iter_batches(eval_examples))
+    loss_coeffs = TaylorMode([state.unflatten(c) for c in saved_coeffs]).losses(exp.objective, state, exp.test_loader.iter_batches(eval_examples))
     f_coeffs = loss_coeffs.reshape(order + 1, n_subsets, n_test).mean(-1)  # [order + 1, n_fns]
     with torch.no_grad():
         losses = torch.cat([exp.objective.example_losses(retrained, X, Y)[0] for X, Y in exp.test_loader.iter_batches(eval_examples)])

@@ -64,7 +64,7 @@ def weighted_loss(magic, X, Y, w):
 @pytest.mark.parametrize("n_steps", [1, 4, 11, 27])  # n_steps^(1/passes) exact, and not (uneven last chunk)
 def test_replay_reconstructs_training(n_steps, passes):
     magic, _, _, state = setup("momentum")
-    forward = [s.apply(lambda t: t.clone()) for _, s, _ in magic.train.trace(state, n_steps=n_steps)]  # (with the final state)
+    forward = [s.apply(lambda t: t.clone()) for _, s, *_ in magic.train.trace(state, n_steps=n_steps)]  # (with the final state)
     replayed = list(magic.replay(state, n_steps=n_steps, passes=passes))
     assert len(replayed) == n_steps + 1
     for a, b in zip(reversed(forward), replayed):
@@ -104,7 +104,7 @@ def test_centralflow_magic_matches_finite_differences(float64, monkeypatch):
     sharpness = hessian_eigs(magic.objective.hvp_fn(state.params, X, Y), state.eigvecs, rtol=1e-8)[0][0]
     state = replace(state, lr=LRSchedule(6 / sharpness.item()))  # starts well above the edge 2 / lr: several critical eigenvalues
     n_steps, eval_sets = 6, [test_loader.dataset.examples(idx) for idx in (torch.arange(10), torch.arange(20, 50))]
-    states = [s for _, s, _ in magic.train.trace(state, n_steps=n_steps, pbar=False)]
+    states = [s for _, s, *_ in magic.train.trace(state, n_steps=n_steps, pbar=False)]
     n_critical = [int(s.stats["n_critical"]) for s in states[1:]]
     assert min(n_critical) == 0 and max(n_critical) >= 3, n_critical  # below the edge too
     d_state = states[-1].cotangent(magic.objective.eval_grads(states[-1].params, eval_sets)[1])
@@ -157,12 +157,12 @@ def test_lr_schedule(optimizer, float64):
 
 
 def test_train_yields_grads(float64):
-    """`train.trace` yields (t, s_t, g_t) with g_t the gradient of batch t at s_t (None at the end), all detached."""
+    """`train.trace` yields (t, s_t, g_t, scalars_t) with g_t the gradient of batch t at s_t (None at the end), all detached."""
     magic, _, _, state = setup("sgd")
-    for t, s, grads in magic.train.trace(state, n_steps=2):
+    for t, s, grads, scalars in magic.train.trace(state, n_steps=2):
         assert not any(p.requires_grad for p in s.params.values())
         if grads is None:
-            assert t == 2
+            assert t == 2 and not scalars
             continue
         X, Y, _ = magic.loader.get_batch(t)
         params = {k: p.clone().requires_grad_() for k, p in s.params.items()}
@@ -186,7 +186,7 @@ def test_tangent_matches_finite_differences(float64, optimizer):
     v = [x / l2_norm(v) for x in v]
 
     def trajectory(sign):
-        return [s for _, s, _ in magic.train.trace(state.unflatten([s + sign * eps * x for s, x in zip(state, v)]), n_steps=n_steps, pbar=False)]
+        return [s for _, s, *_ in magic.train.trace(state.unflatten([s + sign * eps * x for s, x in zip(state, v)]), n_steps=n_steps, pbar=False)]
 
     expected = torch.stack([l2_norm((x - y) / (2 * eps) for x, y in zip(a, b)) for a, b in zip(trajectory(1), trajectory(-1))])
     logged = logger.metrics()

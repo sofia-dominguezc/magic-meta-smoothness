@@ -104,7 +104,7 @@ def run(exp: Experiment, out_dir: Path, n_models: int, eps: float, direction: st
         zeros = start_state.apply(torch.zeros_like)
         central, tangent, second = start_state, replace(zeros, params=d), zeros  # s_t + a_t + b_t / 2: 2nd-order expansion in the perturbation
         out: dict[str, list[Tensor]] = defaultdict(list)  # name -> per step
-        for t, perturbed, grads in magic.train.trace(init, n_steps=n_steps, start=start):
+        for t, perturbed, grads, _ in magic.train.trace(init, n_steps=n_steps, start=start):
             center, T = central.params, tangent.params
             D = {k: p.detach() - center[k] for k, p in perturbed.params.items()}
             S = {k: T[k] + second.params[k] / 2 for k in T}  # first + second order

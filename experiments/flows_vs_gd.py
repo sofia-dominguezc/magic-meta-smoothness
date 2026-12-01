@@ -62,7 +62,7 @@ def flows_vs_gd(exp_dir: Path, device: str = "cpu", compile: bool = False, cf: b
         states = {}
         for name, (substeps, trace) in traces.items():
             for _ in range(substeps if t > start else 1):
-                _, states[name], _ = next(trace)
+                _, states[name], *_ = next(trace)
         X, Y, _ = loader.get_batch(min(t, end - 1))
         gd_params = flat(states["gd"].params)
         lr = states["gd"].lr(t)

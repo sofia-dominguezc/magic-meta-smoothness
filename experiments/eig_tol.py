@@ -36,7 +36,7 @@ def eig_tol(exp_dir: Path, device: str = "cpu", num_top_eigs: int = 2, num_neg_e
     warm: dict[tuple[int, int], dict[str, Tensor]] = {}  # (tol index, sign) -> eigenvectors [ks[sign], *shape]
     out_steps, eigvals, iters = [], [], []
 
-    for t, state, _ in magic.train.trace(exp.start_state, n_steps=steps, start=start):
+    for t, state, *_ in magic.train.trace(exp.start_state, n_steps=steps, start=start):
         if (t - start) % eig_every != 0 or t == start:
             continue
         X, Y, _ = magic.loader.get_batch(t)

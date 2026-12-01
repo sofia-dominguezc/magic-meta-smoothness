@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from functools import partial
 from tqdm import tqdm
 from dataclasses import dataclass, field
-from typing import Any, Callable, Concatenate, Generator, Iterator, Self, Sequence
+from typing import Any, Callable, Concatenate, Generator, Iterable, Iterator, Self, Sequence
 
 import torch
 import torch.autograd.forward_ad as fwAD
@@ -49,11 +49,15 @@ class Stepper:
     """Context manager around a training step"""
 
     @contextmanager
-    def attach(self, state: OptimState) -> Iterator[OptimState]:
+    def attach(self, state: OptimState) -> Generator[OptimState]:
         yield state
 
     def detach(self, next_state: OptimState) -> OptimState:
         return next_state.apply(lambda s: s.detach())
+
+    def value(self, x: Tensor) -> Tensor:
+        """The plain tensor of an output of the attached step (loss, model outputs)"""
+        return x.detach()
 
 
 class ForwardMode(Stepper):
@@ -63,7 +67,7 @@ class ForwardMode(Stepper):
         self.tangent = tangent
 
     @contextmanager
-    def attach(self, state: OptimState) -> Iterator[OptimState]:
+    def attach(self, state: OptimState) -> Generator[OptimState]:
         with fwAD.dual_level():
             yield state.unflatten([fwAD.make_dual(s, tan) for s, tan in zip(state, self.tangent)])
 
@@ -71,6 +75,53 @@ class ForwardMode(Stepper):
         detached = next_state.apply(lambda s: s.detach())
         self.tangent = detached.unflatten([fwAD.unpack_dual(s).tangent.detach() for s in next_state])
         return detached
+
+
+class TaylorMode(Stepper):
+    """Attach the Taylor coefficients of the state (orders 1, ..., K) in one scalar eps before a step and detach on exit:
+    the state and the training weights 1 + eps * direction are truncated power series in eps, stepped like tensors
+    (`PolyTensor`s, github.com/samuel-gunn/poly-tensors: optional, imported on use)"""
+
+    def __init__(self, coeffs: list[OptimState]):
+        self.coeffs = coeffs
+
+    @classmethod
+    def zeros(cls, state: OptimState, order: int):
+        """A state that doesn't depend on eps"""
+        return cls([state.unflatten([torch.zeros_like(s) for s in state]) for _ in range(order)])
+
+    @staticmethod
+    def weights(direction: Tensor, order: int) -> Tensor:
+        """The training weights 1 + eps * `direction` [N] (the `weights` of `Magic.train`)"""
+        from polytensors import PolyTensor
+        return PolyTensor((torch.ones_like(direction), direction), degree=order)
+
+    def series(self, state: OptimState) -> OptimState:
+        """The state whose tensors are the power series `state` + sum_k eps^k `coeffs[k - 1]`"""
+        from polytensors import PolyTensor
+        orders = [list(order) for order in self.coeffs]
+        return state.unflatten([PolyTensor((s, *(order[i].to(s.device) for order in orders))) for i, s in enumerate(state)])
+
+    @contextmanager
+    def attach(self, state: OptimState) -> Generator[OptimState]:
+        from polytensors import PolyTensor
+        with PolyTensor.retain_wrappers(), PolyTensor.plain_range():
+            yield self.series(state)
+
+    def detach(self, next_state: OptimState) -> OptimState:
+        self.coeffs = [next_state.unflatten([s.coeffs[k].detach() for s in next_state]) for k in range(1, len(self.coeffs) + 1)]
+        return next_state.unflatten([s.value.detach() for s in next_state])
+
+    def value(self, x: Any) -> Tensor:  # (a `PolyTensor`)
+        return x.value.detach()
+
+    @torch.no_grad()
+    def losses(self, objective: Objective, state: OptimState, batches: Iterable[tuple[Tensor, Tensor]]) -> Tensor:
+        """The Taylor coefficients [K + 1, #examples] of the loss of each example of `batches` (X, Y) at `state`"""
+        from polytensors import PolyTensor
+        with PolyTensor.plain_range():
+            params = self.series(state).params
+            return torch.cat([torch.stack(objective.example_losses(params, X, Y)[0].coeffs) for X, Y in batches], 1)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -91,13 +142,10 @@ class Magic:
     @traceable
     def train(
         self, init_state: OptimState, *, n_steps: int, start: int = 0, weights: Tensor | None = None,
-        log: Logger | None = None, stepper: Stepper = Stepper(), pbar: bool = True,
-    ) -> Generator[tuple[int, OptimState, dict[str, Tensor] | None], None, OptimState]:
+        stepper: Stepper = Stepper(), pbar: bool = True,
+    ) -> Generator[tuple[int, OptimState, dict[str, Tensor] | None, dict[str, Tensor]], None, OptimState]:
         """Train on steps [start, start + n_steps) and return the trained state.
-        `weights`: of the training examples [N]
-        `log`: gets each step's loss, metrics and stats
-        `stepper`: e.g. `ForwardMode` to propagate a tangent
-        Yields (t, state_t, grads_t) for each step, and (T, state_T, None) at the end
+        Yields (t, state_t, grads_t, metrics_t = the step's loss, mean metrics and stats)
         """
         state = init_state.apply(lambda t: t.to(self.device, non_blocking=True, copy=True))
         second_order = isinstance(state, SecondOrderState)
@@ -113,19 +161,21 @@ class Magic:
             X, Y, idx = self.loader.get_batch(t)
             forward_step = partial(forward_fn, X=X, Y=Y, weights=None if weights is None else weights[idx])
 
-            with stepper.attach(state) as state:
+            with stepper.attach(state) as state:  # compute forward-mode derivatives
                 for p in state.params.values():
                     p.requires_grad_()
                 next_state, grads, loss, out = state.step(t, forward_step)
                 next_state = stepper.detach(next_state)
-            yield t, state.apply(lambda s: s.detach()), {k: g.detach() for k, g in grads.items()}
+
+            train_metrics = {
+                "loss": stepper.value(loss),
+                **{k: v.mean() for k, v in metrics(stepper.value(out), Y).items()},
+                **next_state.stats,
+            }
+            yield t, state.apply(lambda s: s.detach()), {k: g.detach() for k, g in grads.items()}, train_metrics
             state = next_state
 
-            if log is not None:
-                train_metrics = {k: v.mean() for k, v in metrics(out.detach(), Y).items()}
-                log.log(t, loss=loss.detach(), **train_metrics, **state.stats)
-
-        yield start + n_steps, state, None
+        yield start + n_steps, state, None, {}
         return state.apply(lambda t: t.detach().cpu())
 
     def replay(
@@ -140,7 +190,7 @@ class Magic:
         chunk_size = math.ceil(n_steps ** ((passes - 1) / passes))
         checkpoints = [
             state.apply(lambda t: t.to("cpu", copy=True))
-            for t, state, _ in self.train.trace(init_state, n_steps=n_steps, start=start, pbar=pbar)
+            for t, state, *_ in self.train.trace(init_state, n_steps=n_steps, start=start, pbar=pbar)
             if (t - start) % chunk_size == 0 or t == start + n_steps
         ]
         yield checkpoints.pop()  # final state
@@ -172,10 +222,11 @@ class Magic:
             weights = torch.ones(len(indices), device=self.device, dtype=X.dtype).requires_grad_()
             forward_fn = partial(self.objective.forward, X=X, Y=Y, weights=weights)
             *d_inputs, d_batch_weights = state.vjp(t, forward_fn, [*state, weights], d_state, next_state)
-            d_state = d_state.unflatten(d_inputs)
 
+            d_state = d_state.unflatten(d_inputs)
             next_state = state
             d_weights.index_add_(-1, indices, d_batch_weights)
+
             if log is not None:
                 params = {k: p.detach() for k, p in state.params.items()}
                 for i, (X_i, Y_i) in enumerate(eval_sets):
@@ -205,7 +256,7 @@ HAS_NVML = importlib.util.find_spec("pynvml") is not None  # `torch.cuda.utiliza
 
 @dataclass
 class TrainLog:
-    """`Magic.train` with more logs than its own (loss, metrics, stats):
+    """`Magic.train` logging the scalars it yields (loss, metrics, stats) and:
     - "lr" if scheduled, "param_norm", "grad_norm", "grad_displacement" = |g_t - g_{t-1}| / |g_{t-1}|, "gpu_gb", "gpu_util"
     - `tangent`: "tangent_norm" of ds_t/ds_start v for a random v (forward-mode AD)
     - every `eval_every` steps: "test_<name>" on `n_test` random test examples (None: all; always at the last step),
@@ -241,9 +292,10 @@ class TrainLog:
                 tangent = [torch.randn(s.shape, generator=g, dtype=torch.float32).to(self.magic.device, s.dtype) for s in init_state]
                 self.carry["tangent"] = [v / l2_norm(tangent).to(v.dtype) for v in tangent]
             stepper = ForwardMode(init_state.unflatten(self.carry["tangent"]))
-        for t, state, grads in self.magic.train.trace(init_state, n_steps=n_steps, start=start, log=self.logger, stepper=stepper):
+        for t, state, grads, scalars in self.magic.train.trace(init_state, n_steps=n_steps, start=start, stepper=stepper):
             yield t, state
             self.log(t, state, grads)
+            self.logger.log(t, **scalars)
             if isinstance(stepper, ForwardMode):
                 self.carry["tangent"] = list(stepper.tangent)
         return state.apply(lambda s: s.cpu())

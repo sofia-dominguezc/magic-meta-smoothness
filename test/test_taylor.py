@@ -10,8 +10,7 @@ pytest.importorskip("polytensors")
 
 from experiments.taylor import taylor
 from main import Experiment, ExperimentConfig, main
-from src.magic import Magic
-from src.taylor import TaylorMode, taylor_losses
+from src.magic import Magic, TaylorMode
 
 
 def flat(tensors) -> torch.Tensor:
@@ -37,7 +36,7 @@ def test_taylor_matches_finite_differences(optimizer, float64):
         assert (flat(coeffs) - fd).norm() < 1e-4 * fd.norm()
 
     batch = [exp.test_ds.examples(torch.arange(20))]
-    loss_coeffs = taylor_losses(exp.objective, final, stepper.coeffs, batch)  # [4, 20]
+    loss_coeffs = stepper.losses(exp.objective, final, batch)  # [4, 20]
     losses = {i: exp.objective.example_losses(run.params, *batch[0])[0] for i, run in runs.items()}
     assert torch.allclose(loss_coeffs[0], losses[0], atol=1e-12)
     assert ((losses[1] - losses[-1]) / (2 * h) - loss_coeffs[1]).norm() < 1e-4 * loss_coeffs[1].norm()
