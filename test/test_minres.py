@@ -5,7 +5,7 @@ import torch
 from torch.func import functional_call
 
 from src.lobpcg import flatten, hessian_eigs, unflatten
-from src.optimizers import dict_zip
+from src.optimizers import dot
 from src.objective import cross_entropy, hvp_from_grads
 from src.sdcp import minres
 from test.test_magic import setup
@@ -88,13 +88,13 @@ def newton_step_unrolled(s, t: int, grads: dict[str, torch.Tensor]):
     solve, which `NewtonState.vjp` (implicit) matches up to the tolerance."""
     hvp_fn, shapes = hvp_from_grads(grads, s.params), {k: p.shape for k, p in s.params.items()}
     _, v, _ = hessian_eigs(hvp_fn, s.eigvec, sign=-1, batched=False)
-    min_eig = torch.stack([(v_k * hv).sum() for v_k, hv in dict_zip(v, hvp_fn(v, create_graph=True)).values()]).sum()
+    min_eig = dot(v, hvp_fn(v, create_graph=True))
     shift = (-2 * min_eig).clamp_min(0) + s.damping
-    rhs = flatten({k: g + s.wd * p for k, (p, g) in dict_zip(s.params, grads).items()}, batched=False)
+    rhs = flatten({k: grads[k] + s.wd * p for k, p in s.params.items()}, batched=False)
     A = lambda V: flatten(hvp_fn(unflatten(V, shapes), create_graph=True))
     X, _, _ = minres(A, rhs, shift=shift, rtol=s.rtol, x0=flatten(s.newton, batched=False))
     x = unflatten(X, shapes)
-    params = {k: p - s.lr(t) * x_k for k, (p, x_k) in dict_zip(s.params, x).items()}
+    params = {k: p - s.lr(t) * x[k] for k, p in s.params.items()}
     return replace(s, params=params, newton={k: x_k.detach() for k, x_k in x.items()}, eigvec=v)  # the same warm starts as `step`
 
 
@@ -103,7 +103,7 @@ def test_newton_state(float64):
     negative eigenvalue, and saves the direction and the stats (aux: no MAGIC state); its `vjp` matches autograd through
     `newton_step_unrolled`, and so does MAGIC through a training of such steps."""
     magic, train_ds, test_loader, state = setup("newton")
-    assert state.groups == ("params",) and state.aux == ("newton", "eigvec", "stats") and len(list(state)) == len(state.params)
+    assert state.groups == ("params",) and state.aux_groups == ("stats", "newton", "eigvec") and len(list(state)) == len(state.params)
     X, Y, idx = magic.loader.get_batch(0)
     sizes = [p.numel() for p in state.params.values()]
     s = state.apply(lambda t: t.clone().requires_grad_())
@@ -116,13 +116,14 @@ def test_newton_state(float64):
         return cross_entropy(functional_call(magic.objective.model, unflat, (X,)), Y).mean()
 
     H = torch.func.hessian(flat_loss)(torch.cat([p.detach().flatten() for p in s.params.values()]))
-    rhs = torch.cat([(g + 0.01 * p).detach().flatten() for p, g in dict_zip(s.params, grads).values()])
-    new = s._update(0, grads)
+    rhs = torch.cat([(grads[k] + 0.01 * p).detach().flatten() for k, p in s.params.items()])
+    forward_fn = lambda p, weights: ((weights[idx] * cross_entropy(functional_call(magic.objective.model, p, (X,)), Y)).mean(), None)
+    new = s.step(0, forward_fn, w)[0]
     min_eig = torch.linalg.eigvalsh(H)[0]
     assert min_eig < 0 and state._shift(new.stats["eig/-1"]) > state.damping  # the shift is active: the Rayleigh term of `vjp` is tested
     torch.testing.assert_close(new.stats["eig/-1"], min_eig, rtol=0.1, atol=0)  # (LOBPCG rtol, from a random start)
     x = torch.linalg.solve(H + state._shift(new.stats["eig/-1"]) * torch.eye(len(rhs)), rhs)
-    torch.testing.assert_close(torch.cat([(p - n).flatten() for p, n in dict_zip(s.params, new.params).values()]), x, rtol=1e-7, atol=1e-9)
+    torch.testing.assert_close(torch.cat([(p - new.params[k]).flatten() for k, p in s.params.items()]), x, rtol=1e-7, atol=1e-9)
     torch.testing.assert_close(torch.cat([v.flatten() for v in new.newton.values()]), x, rtol=1e-7, atol=1e-9)
     assert 0 < new.stats["newton_iters"] < len(rhs) and new.stats["residual"] <= 1e-10 * rhs.norm()
     assert not new.newton["out.weight"].requires_grad and new.newton["out.weight"].shape == s.params["out.weight"].shape
@@ -131,8 +132,9 @@ def test_newton_state(float64):
     g = torch.Generator().manual_seed(0)
     d_state = new.apply(lambda t: torch.randn(2, *t.shape, generator=g))  # 2 cotangents on the new state (aux ignored)
     expected = torch.autograd.grad(list(newton_step_unrolled(s, 0, grads)), [*s, w], list(d_state), is_grads_batched=True, retain_graph=True)
-    forward_fn = lambda p: ((w[idx] * cross_entropy(functional_call(magic.objective.model, p, (X,)), Y)).mean(), None)
-    cotangents = s.vjp(0, forward_fn, [*s, w], d_state)
+    pullback = s.vjp(0, forward_fn, w)
+    per_fn = [pullback(d_state.apply(lambda d: d[i])) for i in range(2)]
+    cotangents = [torch.stack(d) for d in zip(*([*d_s, d_w] for d_s, d_w in per_fn))]
     assert len(cotangents) == len(expected) == len(sizes) + 1
     for a, b in zip(cotangents, expected):
         torch.testing.assert_close(a, b, rtol=1e-6, atol=1e-8)

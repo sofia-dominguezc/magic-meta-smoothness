@@ -167,7 +167,8 @@ def test_centralflow(tmp_path, float64):
     assert all(v.shape == (2, *final["params"][k].shape) for k, v in final["eigvecs"].items())  # n_critical 1 + 1
     logged = torch.load(tmp_path / "full_model" / "metrics.pt", weights_only=True)
     n_substeps = 3 * CentralFlowState.SUBSTEPS
-    assert all(len(logged[k]["step"]) == n_substeps for k in ("eig/1", "eig/2", "eig_iters", "n_critical", "oscillation"))
+    assert all(len(logged[k]["step"]) == n_substeps for k in ("eig/1", "eig_iters", "n_critical", "oscillation"))
+    assert len(logged["eig/2"]["step"]) == n_substeps - 1  # (a second vector tracked once one eigenvalue is critical)
     assert (logged["n_critical"]["value"] == 1).all()
     torch.testing.assert_close(logged["eig/1"]["value"][4:12], torch.ones(8), rtol=1e-2, atol=0)  # on the edge (batches 1 and 2)
     assert (logged["oscillation"]["value"][:12] > 0).all()

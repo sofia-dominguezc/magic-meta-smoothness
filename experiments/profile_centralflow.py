@@ -36,7 +36,7 @@ from src.lobpcg import hessian_eigs
 from src.objective import hvp_from_forward, hvp_from_grads
 from src.magic import Magic
 from src.optimizers import LRSchedule
-from src.second_order import COMPILED, CentralFlowState, Loss, LossGraph, chunked_hvp, curvature_grad, curvature_grad_vjp
+from src.second_order import COMPILED, CentralFlowState, Loss, chunked_hvp, curvature_grad, curvature_grad_vjp
 
 GB = 2**30
 
@@ -161,8 +161,9 @@ def unit_costs(magic: Magic, X: Tensor, Y: Tensor, params: dict[str, Tensor], me
 
     # a pair's curvature and its gradient by stateful autograd (STATEFUL), then by torch.func (the step, the eigenvector term) and its adjoint (the vjp)
     u, v, d_curvature_grad = (random_vectors(params, None, seed=seed) for seed in (3, 5, 4))
-    attempt("pair, stateful", lambda: CentralFlowState._graph_curvature(LossGraph(params, hvp_fn), u, v), 3)
-    loss = Loss(partial(magic.objective.forward, X=X, Y=Y), {k: p.detach() for k, p in params.items()}, {"weights": weights.detach()})
+    loss = Loss(lambda p, w: magic.objective.forward(p, X, Y, w), {k: p.detach() for k, p in params.items()}, weights.detach())
+    stateful = type("Stateful", (CentralFlowState,), {"STATEFUL": True})(params=params, lr=LRSchedule(1.0))
+    attempt("pair, stateful", lambda: stateful._pair_curvature(loss, hvp_fn, u, v), 3)
     pair_fn, vjp_fn = (COMPILED[fn] if compile else fn for fn in (curvature_grad, curvature_grad_vjp))
     with torch.no_grad():
         attempt("pair, func: first call", lambda: pair_fn(*loss, u, v))
@@ -233,8 +234,7 @@ class Phases:
         return {name: t - prev for (_, prev), (name, t) in zip(self.marks, self.marks[1:])}
 
     def patch(self, monkeypatch: dict):
-        """Mark the end of `_top_eigs` (lobpcg), `_pair_fn` (loss graphs), the curvatures of the step, `_flow_update`, the
-        vjp's `_loss` (the backward to the curvatures before it) and `minres` (its start too: the pairs' adjoint before it)"""
+        """Mark the end of `_top_eigs` (lobpcg), the curvatures of the step, `_flow_update` and `minres` (its start too)"""
         def after(name: str, fn, first_only: bool = False):
             def wrapper(*args, **kwargs):
                 result = fn(*args, **kwargs)
@@ -251,14 +251,12 @@ class Phases:
                 return result
             return wrapper
 
-        originals = {name: getattr(CentralFlowState, name) for name in ("_top_eigs", "_pair_fn", "_pair_curvatures", "_flow_update", "_loss")}
+        originals = {name: getattr(CentralFlowState, name) for name in ("_top_eigs", "_pair_curvatures", "_flow_update")}
         monkeypatch["CentralFlowState"] = originals
         monkeypatch["minres"] = second_order.minres
         CentralFlowState._top_eigs = after("lobpcg", originals["_top_eigs"])
-        CentralFlowState._pair_fn = after("loss graphs", originals["_pair_fn"])
         CentralFlowState._pair_curvatures = after("curvatures", originals["_pair_curvatures"])
         CentralFlowState._flow_update = after("flow update", originals["_flow_update"])
-        CentralFlowState._loss = after("to the curvatures", originals["_loss"], first_only=True)
         second_order.minres = before_and_after("minres", second_order.minres)
 
     @staticmethod
@@ -273,10 +271,10 @@ def step_costs(magic: Magic, X: Tensor, Y: Tensor, params: dict[str, Tensor], me
                compile: bool, rows: list[dict]):
     """`n_steps` steps from `params` with the lr of exactly `k` critical eigenvalues and the vjp of the last one, by phase, eager
     and (`compile`) with the compiled HVPs, into `rows`"""
-    forward_fn = partial(magic.objective.forward, X=X, Y=Y)
+    forward_fn = lambda p, w: magic.objective.forward(p, X, Y, w)
     phases = Phases(meter.cuda)
     with torch.no_grad():
-        eigvals, eigvecs, _ = hessian_eigs(chunked_hvp(hvp_from_forward(forward_fn, params)),
+        eigvals, eigvecs, _ = hessian_eigs(chunked_hvp(hvp_from_forward(lambda p: forward_fn(p, None), params)),
                                            random_vectors(params, max(k + 1, 4), seed=1), rtol=CentralFlowState.EIG_RTOL)
     lr = CentralFlowState.THRESHOLD / (eigvals[k - 1] * eigvals[k]).sqrt().item()  # exactly k eigenvalues above THRESHOLD / lr
     click.echo(f"  top eigenvalues {[f'{v:.3g}' for v in eigvals.tolist()]}: lr {lr:.3g}")
@@ -309,13 +307,13 @@ def step_costs(magic: Magic, X: Tensor, Y: Tensor, params: dict[str, Tensor], me
                 def step():
                     nonlocal state, previous
                     previous = state.apply(lambda p: p.detach().requires_grad_())
-                    state = previous.step(t, forward_fn)[0].apply(lambda p: p.detach())
+                    state = previous.step(t, forward_fn, torch.ones(len(X), device=device))[0].apply(lambda p: p.detach())
                     return f"{int(state.stats['n_critical'])} critical, {int(state.stats['eig_iters'])} LOBPCG iterations"
                 if not measured(f"step {t}", step, end="rest", compiled=compiled):
                     break
             weights = torch.ones(len(X), device=device, requires_grad=True)  # the vjp of the last step: from its state, with the next state's aux
-            d_state = state.apply(lambda p: torch.randn(1, *p.shape, generator=torch.Generator().manual_seed(0)).to(p))
-            measured(f"vjp of step {n_steps - 1}", lambda: previous.vjp(n_steps - 1, partial(forward_fn, weights=weights), [*previous, weights], d_state, state) and None,
+            d_state = state.apply(lambda p: torch.randn(p.shape, generator=torch.Generator().manual_seed(0)).to(p))
+            measured(f"vjp of step {n_steps - 1}", lambda: previous.vjp(n_steps - 1, forward_fn, weights, state)(d_state) and None,
                      end="eigenvector term", compiled=compiled)
             del previous, state
             if meter.cuda:

@@ -36,7 +36,7 @@ from torch import Tensor
 from main import Experiment
 from src.magic import Magic
 from src.logging import fig_title
-from src.optimizers import dict_zip, OptimState
+from src.optimizers import OptimState
 from src.second_order import SecondOrderState
 
 
@@ -57,7 +57,7 @@ DIRECTIONS: dict[str, Callable[[dict[str, Tensor], int], dict[str, Tensor]]] = {
 
 def dot(a: dict[str, Tensor], b: dict[str, Tensor]) -> Tensor:
     """Inner product of two dicts of tensors as vectors"""
-    return torch.stack([(x.double() * y.double()).sum() for x, y in dict_zip(a, b).values()]).sum()
+    return torch.stack([(x.double() * y.double()).sum() for x, y in zip(a.values(), b.values())]).sum()
 
 
 def taylor(f: Callable, x: list[Tensor], a: list[Tensor], b: list[Tensor]):

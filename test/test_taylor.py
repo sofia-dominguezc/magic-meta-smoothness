@@ -6,8 +6,6 @@ import torch
 from click.testing import CliRunner
 from matplotlib.figure import Figure
 
-pytest.importorskip("polytensors")
-
 from experiments.taylor import taylor
 from main import Experiment, ExperimentConfig, main
 from src.magic import Magic, TaylorMode
@@ -17,7 +15,7 @@ def flat(tensors) -> torch.Tensor:
     return torch.cat([t.flatten() for t in tensors])
 
 
-@pytest.mark.parametrize("optimizer", ["sgd", "momentum", "heun"])
+@pytest.mark.parametrize("optimizer", ["sgd", "momentum"])
 def test_taylor_matches_finite_differences(optimizer, float64):
     """The Taylor coefficients in eps of the state trained with the weights 1 + eps * direction, and of the example losses,
     are the finite differences of its retrainings"""

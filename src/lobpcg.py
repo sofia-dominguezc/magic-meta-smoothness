@@ -11,10 +11,11 @@ from torch import Tensor
 def torch_lobpcg(
     A: Callable[[Tensor], Tensor],
     X: Tensor,
-    max_iter=200,  # SGD: ~1-5 for positive eigs, ~10-20 for negative eigs
+    max_iter=100,  # SGD: ~1-5 for positive eigs, ~10-20 for negative eigs
     rtol=0.03,  # barely any difference from 1e-3 to 1e-1
 ) -> tuple[Tensor, Tensor, int]:
     """Finds the top k eigenvalues/eigenvectors of the n x n linear operator A.
+    A is applied to the residuals only (k columns at the start, then k per iteration): A X and A P follow by linearity.
 
     Args:
       A (Callable: Array -> Array): function representing an [n x n] linear operator.
@@ -39,36 +40,29 @@ def torch_lobpcg(
         return evals[:k], evecs[:, :k], 0
 
     X = _orthonormalize(X)
-    P = _extend_basis(X, X.shape[1])
     AX = A(X)
-    theta = torch.sum(X * AX, dim=0, keepdim=True)
+    theta = torch.sum(X * AX, dim=0)
     R = AX - theta * X
+    P = AP = X[:, :0]
     converged = 0
     n_iter = 0
     while converged < k and n_iter < max_iter:
         n_iter += 1
         R = _project_out(torch.cat((X, P), dim=1), R)
-        XPR = torch.cat((X, P, R), dim=1)
-        A_XPR = A(XPR)
-        theta, Q = _eigh_ascending(XPR.T @ A_XPR)
+        XPR, A_XPR = torch.cat((X, P, R), dim=1), torch.cat((AX, AP, A(R)), dim=1)
+        gram = XPR.T @ A_XPR
+        theta, Q = _eigh_ascending((gram + gram.T) / 2)
         theta = theta[:k]
         B = Q[:, :k]
-        normB = torch.linalg.norm(B, ord=2, dim=0, keepdim=True)
-        B /= normB
-        X = XPR @ B
-        normX = torch.linalg.norm(X, ord=2, dim=0, keepdim=True)
-        X /= normX
         q, _ = torch.linalg.qr(Q[:k, k:].T)
-        diff_rayleigh_ortho = Q[:, k:] @ q
-        P = XPR @ diff_rayleigh_ortho
-        normP = torch.linalg.norm(P, ord=2, dim=0, keepdim=True)
-        P /= torch.where(normP == 0, 1.0, normP)
-        AX = A_XPR @ B / normX  # = A(X)
+        C = Q[:, k:] @ q  # P: the rest of the basis' span that moved X
+        X, P = XPR @ B, XPR @ C
+        normX, normP = (torch.linalg.norm(V, ord=2, dim=0, keepdim=True) for V in (X, P))
+        normP = torch.where(normP == 0, 1.0, normP)
+        X, P, AX, AP = X / normX, P / normP, A_XPR @ B / normX, A_XPR @ C / normP
         R = AX - theta[None, :] * X
         resid_norms = torch.linalg.norm(R, ord=2, dim=0)
-        # |theta| (JAX: theta): on an indefinite operator a negative Ritz value would make the bound ~0
-        res_converged = resid_norms < rtol * (torch.linalg.norm(AX, ord=2, dim=0) + theta.abs())
-        converged = torch.sum(res_converged)
+        converged = torch.sum(resid_norms < rtol * (torch.linalg.norm(AX, ord=2, dim=0) + theta.abs()))
     return theta, X, n_iter
 
 
@@ -114,24 +108,6 @@ def _svqb(X):
     return orthoX
 
 
-def _extend_basis(X, m):
-    n, k = X.shape
-    Xupper, Xlower = X[:k], X[k:]
-    u, s, vt = torch.linalg.svd(Xupper)
-    y = torch.concatenate([Xupper + u @ vt, Xlower], dim=0)
-    other = torch.concatenate(
-        [
-            torch.eye(m, dtype=X.dtype, device=X.device),
-            torch.zeros((n - k - m, m), dtype=X.dtype, device=X.device),
-        ],
-        dim=0,
-    )
-    w = y @ (vt.T * ((2 * (1 + s)) ** (-1 / 2))[None, :])
-    h = -2 * torch.linalg.multi_dot([w, w[k:, :].T, other])
-    h[k:] += other
-    return h
-
-
 def flatten(d: dict[str, Tensor], batched: bool = True) -> Tensor:
     """{name: [m, *shape]} -> [#params, m] (the batch as columns); not batched: {name: [*shape]} -> [#params]"""
     return torch.cat([v.flatten(1) for v in d.values()], dim=1).T if batched else torch.cat([v.flatten() for v in d.values()])
@@ -147,14 +123,14 @@ def unflatten(V: Tensor, shapes: Mapping[str, torch.Size]) -> dict[str, Tensor]:
 
 def hessian_eigs(
     hvp_fn: Callable[[dict[str, Tensor]], dict[str, Tensor]], eigvecs: dict[str, Tensor],
-    sign: float = 1, batched: bool = True, rtol: float = 0.03,
+    sign: float = 1, batched: bool = True, rtol: float = 0.03, max_iter: int = 200,
 ) -> tuple[Tensor, dict[str, Tensor], int]:
     """The top (sign -1: most negative) eigenvalues of H (`hvp_fn`: V {name: [m, *shape]} -> H V) by `torch_lobpcg`.
     eigvecs {name: [k, *shape]} -> (eigenvalues [k], eigenvectors like `eigvecs`, LOBPCG iterations)
     Not batched: a single start vector {name: [*shape]} -> (eigenvalue [], eigenvector like it, iterations)
     """
     shapes = {name: v.shape[1:] if batched else v.shape for name, v in eigvecs.items()}
-    A = lambda V: sign * flatten(hvp_fn(unflatten(V, shapes)))  # [#params, m] -> [#params, m] (LOBPCG uses m = k and 3k)
+    A = lambda V: sign * flatten(hvp_fn(unflatten(V, shapes)))  # [#params, m] -> [#params, m] (LOBPCG uses m = k)
     X = flatten(eigvecs, batched)
-    eigvals, V, n_iter = torch_lobpcg(A, X if batched else X[:, None], rtol=rtol)
+    eigvals, V, n_iter = torch_lobpcg(A, X if batched else X[:, None], max_iter=max_iter, rtol=rtol)
     return sign * (eigvals if batched else eigvals[0]), unflatten(V if batched else V[:, 0], shapes), n_iter

@@ -2,13 +2,13 @@ import importlib.util
 import math
 import functools
 from contextlib import contextmanager
-from functools import partial
 from tqdm import tqdm
 from dataclasses import dataclass, field
 from typing import Any, Callable, Concatenate, Generator, Iterable, Iterator, Self, Sequence
 
 import torch
 import torch.autograd.forward_ad as fwAD
+from polytensors import PolyTensor
 from torch import Tensor
 
 from src.data import Loader
@@ -16,7 +16,7 @@ from src.lobpcg import hessian_eigs
 from src.logging import Logger, l2_norm
 from src.objective import Objective, metrics
 from src.optimizers import OptimState
-from src.second_order import SecondOrderState
+from src.second_order import SecondOrderState, chunked_hvp
 
 
 class traceable[**P, Y, R]:
@@ -49,7 +49,7 @@ class Stepper:
     """Context manager around a training step"""
 
     @contextmanager
-    def attach(self, state: OptimState) -> Generator[OptimState]:
+    def attach(self, state: OptimState) -> Generator[OptimState, None, None]:
         yield state
 
     def detach(self, next_state: OptimState) -> OptimState:
@@ -67,7 +67,7 @@ class ForwardMode(Stepper):
         self.tangent = tangent
 
     @contextmanager
-    def attach(self, state: OptimState) -> Generator[OptimState]:
+    def attach(self, state: OptimState) -> Generator[OptimState, None, None]:
         with fwAD.dual_level():
             yield state.unflatten([fwAD.make_dual(s, tan) for s, tan in zip(state, self.tangent)])
 
@@ -80,7 +80,7 @@ class ForwardMode(Stepper):
 class TaylorMode(Stepper):
     """Attach the Taylor coefficients of the state (orders 1, ..., K) in one scalar eps before a step and detach on exit:
     the state and the training weights 1 + eps * direction are truncated power series in eps, stepped like tensors
-    (`PolyTensor`s, github.com/samuel-gunn/poly-tensors: optional, imported on use)"""
+    (`PolyTensor`s, github.com/samuel-gunn/poly-tensors)"""
 
     def __init__(self, coeffs: list[OptimState]):
         self.coeffs = coeffs
@@ -93,18 +93,15 @@ class TaylorMode(Stepper):
     @staticmethod
     def weights(direction: Tensor, order: int) -> Tensor:
         """The training weights 1 + eps * `direction` [N] (the `weights` of `Magic.train`)"""
-        from polytensors import PolyTensor
         return PolyTensor((torch.ones_like(direction), direction), degree=order)
 
     def series(self, state: OptimState) -> OptimState:
         """The state whose tensors are the power series `state` + sum_k eps^k `coeffs[k - 1]`"""
-        from polytensors import PolyTensor
         orders = [list(order) for order in self.coeffs]
         return state.unflatten([PolyTensor((s, *(order[i].to(s.device) for order in orders))) for i, s in enumerate(state)])
 
     @contextmanager
-    def attach(self, state: OptimState) -> Generator[OptimState]:
-        from polytensors import PolyTensor
+    def attach(self, state: OptimState) -> Generator[OptimState, None, None]:
         with PolyTensor.retain_wrappers(), PolyTensor.plain_range():
             yield self.series(state)
 
@@ -118,7 +115,6 @@ class TaylorMode(Stepper):
     @torch.no_grad()
     def losses(self, objective: Objective, state: OptimState, batches: Iterable[tuple[Tensor, Tensor]]) -> Tensor:
         """The Taylor coefficients [K + 1, #examples] of the loss of each example of `batches` (X, Y) at `state`"""
-        from polytensors import PolyTensor
         with PolyTensor.plain_range():
             params = self.series(state).params
             return torch.cat([torch.stack(objective.example_losses(params, X, Y)[0].coeffs) for X, Y in batches], 1)
@@ -159,12 +155,12 @@ class Magic:
 
         for t in tqdm(range(start, start + n_steps), disable=not pbar, desc="train"):
             X, Y, idx = self.loader.get_batch(t)
-            forward_step = partial(forward_fn, X=X, Y=Y, weights=None if weights is None else weights[idx])
+            forward_step = lambda params, w: forward_fn(params, X, Y, w)
 
             with stepper.attach(state) as state:  # compute forward-mode derivatives
                 for p in state.params.values():
                     p.requires_grad_()
-                next_state, grads, loss, out = state.step(t, forward_step)
+                next_state, grads, loss, out = state.step(t, forward_step, None if weights is None else weights[idx])
                 next_state = stepper.detach(next_state)
 
             train_metrics = {
@@ -211,7 +207,8 @@ class Magic:
         eval_sets = to_device([list(eval_set) for eval_set in eval_sets], self.device)
         replayed_states = self.replay(init_state, n_steps=n_steps, start=start, passes=passes)
         next_state = next(replayed_states).apply(lambda t: t.to(self.device))
-        d_weights = torch.zeros(len(next(iter(d_state))), len(self.loader.dataset), device=self.device)  # df/dw
+        n_fns = len(next(iter(d_state)))
+        d_weights = torch.zeros(n_fns, len(self.loader.dataset), device=self.device)  # df/dw
 
         pbar = tqdm(total=n_steps, desc="magic")
         for t, state in zip(reversed(range(start, start + n_steps)), replayed_states):
@@ -220,10 +217,11 @@ class Magic:
             state = state.apply(lambda t: t.detach().to(self.device, non_blocking=True).requires_grad_())
 
             weights = torch.ones(len(indices), device=self.device, dtype=X.dtype).requires_grad_()
-            forward_fn = partial(self.objective.forward, X=X, Y=Y, weights=weights)
-            *d_inputs, d_batch_weights = state.vjp(t, forward_fn, [*state, weights], d_state, next_state)
+            pullback = state.vjp(t, lambda params, w: self.objective.forward(params, X, Y, w), weights, next_state)
+            per_fn = [pullback(d_state.apply(lambda d: d[i])) for i in range(n_fns)]  # (d_state_i, d_weights_i)
 
-            d_state = d_state.unflatten(d_inputs)
+            d_state = d_state.unflatten(torch.stack(d) for d in zip(*(list(d_state_i) for d_state_i, _ in per_fn)))
+            d_batch_weights = torch.stack([d_weights_i for _, d_weights_i in per_fn])
             next_state = state
             d_weights.index_add_(-1, indices, d_batch_weights)
 
@@ -339,10 +337,12 @@ class TrainLog:
         for sign, k in ((1, self.n_top_eigs), (-1, self.n_neg_eigs)):
             if k == 0:
                 continue
-            if sign not in eigvecs:
+            n_saved = len(next(iter(eigvecs[sign].values()))) if sign in eigvecs else 0
+            if n_saved != k:  # (a continued run logging more or fewer eigenvalues: keep the saved ones as warm start)
                 g = torch.Generator().manual_seed(t)
-                eigvecs[sign] = {name: torch.randn(k, *p.shape, generator=g, dtype=torch.float32).to(p.device, p.dtype) for name, p in params.items()}
-            eigvals, eigvecs[sign], n_iters = hessian_eigs(hvp_fn, eigvecs[sign], sign)
+                new = {name: torch.randn(max(k - n_saved, 0), *p.shape, generator=g, dtype=torch.float32).to(p.device, p.dtype) for name, p in params.items()}
+                eigvecs[sign] = {name: torch.cat([eigvecs[sign][name][:k], v]) if n_saved else v for name, v in new.items()}
+            eigvals, eigvecs[sign], n_iters = hessian_eigs(chunked_hvp(hvp_fn, chunk_size=3), eigvecs[sign], sign)
             log(t, **{f"eig/{sign * (i + 1)}": eigval for i, eigval in enumerate(eigvals)}, **{f"lobpcg_iters/{sign}": torch.tensor(n_iters)})
         if self.curvature:
             directions = {"grad": grads}

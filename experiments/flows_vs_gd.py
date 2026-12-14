@@ -1,17 +1,18 @@
 """
-Do the central flow and Edge Flow track the gradient descent they model? Train GD (SGD with the config's lr), the central
-flow and Edge Flow side by side from DIR's start state on the same batches (the config's optimizer is ignored), and compare
+Do the central flow and Edge Flow track the gradient descent they model? Train GD (SGD with the config's
+lr) and the flows side by side from DIR's start state on the same batches (the config's optimizer is ignored), and compare
 them at every GD step (running statistics from `Magic.train.trace`, no models stored):
   python -m experiments.flows_vs_gd DIR [--no-cf] [--no-ef] [--eig-every 10] [--eval-every 50] [--n-test 1000] [--window 20] [--device cpu] [--no-show]
 
 Outputs in DIR/vs_gd/ (metrics.pt and metrics.png), one line per model (gd, cf, ef), w = GD's params, c = a flow's:
 - loss: the batch loss; gd_avg: GD's moving average over --window steps; cf+osc: the central flow's prediction of it,
-  loss(c) + oscillation / lr
+  loss(c) + oscillation^2 / lr
 - test_loss, test_acc: on --n-test test examples every --eval-every steps
 - distance: |w - c|; travel: |w - w_0|, |c - w_0| (how far the models move at all)
 - eig: the top Hessian eigenvalue of the batch loss at w (LOBPCG, every --eig-every steps), the ones the flows track, and 2 / lr
-- oscillation: the flow's predicted E|U^T (w - c)|^2 (cf: tr Sigma; ef: |sigma|^2) and GD's sample of it (gd-cf, gd-ef),
-  U = the flow's oscillation directions; n_critical: the central flow's
+- oscillation: the flow's predicted std sqrt(E|U^T (w - c)|^2) (cf: sqrt(tr Sigma); ef: |sigma|) and GD's sample of it
+  (gd-cf, gd-ef), U = the flow's oscillation directions; n_critical: the central flow's
+
 """
 
 from dataclasses import replace
@@ -80,11 +81,11 @@ def flows_vs_gd(exp_dir: Path, device: str = "cpu", compile: bool = False, cf: b
                 log(t, **{f"distance/gd-{name}": (gd_params - params).norm()})
                 if name == "cf":
                     directions, oscillation = flat(state.critical, 1), state.stats["oscillation"]
-                    log(t, **{"eig/cf": state.stats["eig/1"], "n_critical/cf": state.stats["n_critical"], "loss/cf+osc": loss + oscillation / lr})
+                    log(t, **{f"eig/{name}": state.stats["eig/1"], f"n_critical/{name}": state.stats["n_critical"], f"loss/{name}+osc": loss + oscillation**2 / lr})
                 else:
-                    directions, oscillation = flat(state.eigvecs, 1), state.sigma["sigma"].square().sum()
+                    directions, oscillation = flat(state.eigvecs, 1), state.sigma["sigma"].norm()
                     log(t, **{"eig/ef": state.stats["sharpness/1"]})
-                log(t, **{f"oscillation/{name}": oscillation, f"oscillation/gd-{name}": (directions @ (gd_params - params)).square().sum()})
+                log(t, **{f"oscillation/{name}": oscillation, f"oscillation/gd-{name}": (directions @ (gd_params - params)).norm()})
         if t < end and (t - start) % eig_every == 0:
             if gd_eigvec is None:
                 g = torch.Generator().manual_seed(0)
@@ -112,7 +113,7 @@ def flows_vs_gd(exp_dir: Path, device: str = "cpu", compile: bool = False, cf: b
 @click.option("--n-test", type=int, default=1000, show_default=True, help="test examples (a fixed random subset)")
 @click.option("--window", type=int, default=20, show_default=True, help="steps of the moving average of GD's loss")
 @click.option("--device", type=str, default="cpu", show_default=True)
-@click.option("--compile/--no-compile", default=False, help="torch.compile the training passes and the central flow's derivatives")
+@click.option("--compile/--no-compile", default=False, help="torch.compile the training passes and the flows' derivatives")
 @click.option("--show/--no-show", default=True, help="show the plots")
 def main(exp_dir, cf, ef, eig_every, eval_every, n_test, window, device, compile, show):
     flows_vs_gd(exp_dir, device, compile, cf, ef, eig_every, eval_every, n_test, window)

@@ -1,5 +1,4 @@
 from dataclasses import asdict, replace
-from functools import partial
 
 import pytest
 import torch
@@ -10,7 +9,7 @@ from src.objective import cross_entropy, Objective
 from src.lobpcg import hessian_eigs
 from src.magic import Magic, TrainLog
 from src.models import MLP, Linear, ResNet, SimpleCNN, ViT
-from src.optimizers import AdamState, EdgeFlowState, HeunState, LRSchedule, NoisySGDState, SGDMomentumState, SGDState
+from src.optimizers import AdamState, FastFlowState, MixedFlowState, EdgeFlowState, LRSchedule, SGDMomentumState, SGDState
 from src.second_order import CentralFlowState, NewtonState, SharpnessState
 from src.logging import Logger, l2_norm
 
@@ -25,14 +24,14 @@ def setup(optimizer: str, **kwargs):
         state = SGDState(params=params, lr=LRSchedule(0.1), wd=0.01)
     elif optimizer == "momentum":
         state = SGDMomentumState(params=params, lr=LRSchedule(0.1), wd=0.01)
-    elif optimizer == "heun":
-        state = HeunState(params=params, lr=LRSchedule(0.1), wd=0.01, eps=0.5)
-    elif optimizer == "noisysgd":
-        state = NoisySGDState(params=params, lr=LRSchedule(0.1), wd=0.01, EPS=0.1)
     elif optimizer == "sharpness":
         state = SharpnessState(params=params, lr=LRSchedule(1.0), wd=0.01)
     elif optimizer == "edgeflow":
         state = EdgeFlowState(params=params, lr=LRSchedule(0.5), wd=0.01)
+    elif optimizer == "approxflow":
+        state = MixedFlowState(params=params, lr=LRSchedule(1.0), wd=0.01)
+    elif optimizer == "fastflow":
+        state = FastFlowState(params=params, lr=LRSchedule(1.0), wd=0.01)
     elif optimizer == "centralflow":  # 4 warm-start vectors: several critical eigenvalues found at the first step (not one per step)
         eigvecs = {k: torch.randn(4, *p.shape, generator=torch.Generator().manual_seed(0), dtype=p.dtype) for k, p in params.items()}
         state = CentralFlowState(params=params, lr=LRSchedule(1.0), wd=0.01, eigvecs=eigvecs)
@@ -51,9 +50,9 @@ def backprop(magic, state, n_steps, eval_sets, **kwargs):
     return outputs, magic.backprop(state, final.cotangent(f_grads), n_steps=n_steps, **kwargs)[1]
 
 
-def weighted_loss(magic, X, Y, w):
-    """The `forward_fn` of a batch with the example weights `w`"""
-    def forward_fn(params):
+def weighted_loss(magic, X, Y):
+    """The `forward_fn` of a batch: (params, example weights) -> (loss, logits)"""
+    def forward_fn(params, w):
         logits = functional_call(magic.objective.model, params, (X,))
         return (w * cross_entropy(logits, Y)).mean(), logits
 
@@ -72,19 +71,34 @@ def test_replay_reconstructs_training(n_steps, passes):
             assert torch.equal(x, y)
 
 
-@pytest.mark.parametrize("optimizer", ["sgd", "momentum", "adam", "heun", "noisysgd", "sharpness", "edgeflow"])
+@pytest.mark.parametrize("optimizer", ["sgd", "momentum", "adam", "sharpness", "edgeflow", "approxflow", "fastflow"])
 def test_magic_matches_autograd_through_training(optimizer, float64):
     """MAGIC's df/dw must equal autograd through the whole unrolled training (for the sharpness step: through the
     Rayleigh quotient of the detached eigenvector, the same expression)."""
     magic, train_ds, test_loader, state = setup(optimizer)
     n_steps, eval_sets = 11, [torch.arange(10), torch.arange(20, 50)]
+    if optimizer == "approxflow":  # above the edge: the oscillation is on for some steps
+        X, Y, _ = magic.loader.get_batch(0)
+        sharpness = hessian_eigs(magic.objective.hvp_fn(state.params, X, Y), {k: u[0] for k, u in state.eigvecs.items()}, batched=False, rtol=1e-8)[0]
+        state = replace(state, lr=LRSchedule(2.5 / sharpness.item()))
+        states = [s for _, s, *_ in magic.train.trace(state, n_steps=n_steps, pbar=False)]
+        oscillation = [s.stats["oscillation/1"].item() for s in states[1:]]
+        assert max(oscillation) > 1e-2 and min(oscillation) == 0, oscillation
+    if optimizer == "fastflow":  # above the edge: the oscillation is on for some steps
+        X, Y, _ = magic.loader.get_batch(0)
+        top_eigvec = {k: u[0] for k, u in state.eigvecs.items()}
+        sharpness = hessian_eigs(magic.objective.hvp_fn(state.params, X, Y), top_eigvec, batched=False, rtol=1e-8)[0]
+        state = replace(state, lr=LRSchedule(2.5 / sharpness.item()))
+        states = [s for _, s, *_ in magic.train.trace(state, n_steps=n_steps, pbar=False)]
+        oscillation = [s.stats["oscillation/1"].item() for s in states[1:]]
+        assert max(oscillation) > FastFlowState.MIN_EPS and min(oscillation) == 0, oscillation
     outputs, d_weights = backprop(magic, state, n_steps, [test_loader.dataset.examples(idx) for idx in eval_sets])
 
     w = torch.ones(len(train_ds), requires_grad=True)
     s = state.apply(lambda t: t.clone().requires_grad_())
     for t in range(n_steps):
         X, Y, idx = magic.loader.get_batch(t)
-        s = s.step(t, weighted_loss(magic, X, Y, w[idx]), create_graph=True)[0]
+        s = s.step(t, weighted_loss(magic, X, Y), w[idx], create_graph=True)[0]
     for k, idx in enumerate(eval_sets):
         X, Y = test_loader.dataset.examples(idx)
         f = cross_entropy(functional_call(magic.objective.model, s.params, (X,)), Y).mean()
@@ -122,10 +136,10 @@ def test_centralflow_stateful_step_matches_func(float64, monkeypatch):
     X, Y, _ = magic.loader.get_batch(0)
     sharpness = hessian_eigs(magic.objective.hvp_fn(state.params, X, Y), state.eigvecs, rtol=1e-8)[0][0]
     state = replace(state, lr=LRSchedule(6 / sharpness.item())).apply(lambda p: p.detach().requires_grad_())
-    forward_fn = partial(magic.objective.forward, X=X, Y=Y)
-    func = state.step(0, forward_fn)[0]
+    forward_fn, weights = lambda p, w: magic.objective.forward(p, X, Y, w), torch.ones(len(X))
+    func = state.step(0, forward_fn, weights)[0]
     monkeypatch.setattr(CentralFlowState, "STATEFUL", True)
-    stateful = state.step(0, forward_fn)[0]
+    stateful = state.step(0, forward_fn, weights)[0]
     assert int(func.stats["n_critical"]) >= 3
     for name in ("params", "curvatures", "curvature_grads"):
         torch.testing.assert_close(getattr(func, name), getattr(stateful, name), rtol=1e-10, atol=1e-12)
@@ -148,7 +162,7 @@ def test_lr_schedule(optimizer, float64):
     s = state.apply(lambda t: t.clone().requires_grad_())
     for t in range(n_steps):
         X, Y, idx = magic.loader.get_batch(t)
-        s = s.step(t, weighted_loss(magic, X, Y, w[idx]), create_graph=True)[0]
+        s = s.step(t, weighted_loss(magic, X, Y), w[idx], create_graph=True)[0]
     for a, b in zip(final, s):
         torch.testing.assert_close(a, b.detach())
     X, Y = test_loader.dataset.examples(torch.arange(10))
@@ -301,23 +315,6 @@ def test_momentum_matches_torch_optim():
         opt.step()
     for ours, theirs in zip(state.params.values(), torch_params):
         torch.testing.assert_close(ours, theirs.detach())
-
-
-def test_heun_matches_small_sgd_steps(float64):
-    """Both integrate the gradient flow: heun to O(lr^2), far closer than SGD at the same lr."""
-    torch.manual_seed(0)
-    inputs, targets = torch.randn(20, 5), torch.randn(20)
-    forward_fn = lambda params: (((torch.tanh(inputs @ params["a"]) - targets) ** 2).mean(), None)
-
-    def train(state_cls, lr: float, n_steps: int) -> torch.Tensor:
-        state = state_cls(params={"a": torch.ones(5, requires_grad=True)}, lr=LRSchedule(lr), wd=0.01)
-        for t in range(n_steps):
-            state = state.step(t, forward_fn)[0]
-        return state.params["a"]
-
-    flow, heun, sgd = train(SGDState, 1e-4, 20_000), train(HeunState, 0.1, 20), train(SGDState, 0.1, 20)
-    torch.testing.assert_close(heun, flow, rtol=0, atol=1e-3)
-    assert (heun - flow).norm() < 0.1 * (sgd - flow).norm()
 
 
 def test_adam_matches_torch_optim(monkeypatch):

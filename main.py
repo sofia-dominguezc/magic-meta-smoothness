@@ -23,6 +23,7 @@ retrain and magic can be run several times (e.g. with other alphas, more eval se
 experiments/ compares them (experiments/evaluate.py), tunes the lr (experiments/tune_lr.py; needed if `new` is given no
 --lr) and runs whole sweeps (experiments/sweep.py).
 """
+from PIL.ImageEnhance import Sharpness
 
 import json
 import shutil
@@ -39,7 +40,7 @@ from src.data import DATASETS, Dataset, Images, Loader
 from src.magic import Magic, TrainLog, to_device
 from src.objective import LOSSES, Objective
 from src.models import MODELS
-from src.optimizers import AdamState, EdgeFlowState, HeunState, LRSchedule, NoisySGDState, OptimState, SGDMomentumState, SGDState
+from src.optimizers import AdamState, EdgeFlowState, LRSchedule, OptimState, SGDMomentumState, SGDState, MixedFlowState, FastFlowState
 from src.second_order import CentralFlowState, NewtonState, SharpnessState
 from src.logging import Logger, fig_title
 
@@ -56,12 +57,12 @@ class ExperimentConfig:
     n_train: int | None = None  # train on a random subset of this many examples (seeded by data_seed; None: all)
     n_classes: int | None = None  # keep only the first this many classes of the dataset, train and test (None: all)
     batch_size: int = 32
-    optimizer: str = "sgd"  # sgd, momentum, adam, sharpness (SGD with the step size lr / top Hessian eigenvalue), newton, edgeflow, centralflow, heun or noisysgd
+    optimizer: str = "sgd"  # sgd, momentum, adam, sharpness (SGD with the step size lr / top Hessian eigenvalue), newton, edgeflow, centralflow, mixedflow or fastflow
     lr: float | None = None
     lr_schedule: str = "constant"  # or cosine, after `warmup` linear steps (models.LRSchedule)
     warmup: int = 0
     weight_decay: float = 0.0
-    n_steps: int = 400  # gradient descent steps (edge / central flow: SUBSTEPS optimizer steps each, see `Experiment.steps`)
+    n_steps: int = 400  # gradient descent steps (the flows: SUBSTEPS optimizer steps each, see `Experiment.steps`)
     start: int = 0  # train for this many steps before changing weights/logging
     dtype: str = "fp32"  # or bf16: fp32 states with bfloat16 autocast
 
@@ -116,7 +117,12 @@ class Experiment:
     @property
     def substeps(self) -> int:
         """Optimizer steps per step of the config"""
-        return {"edgeflow": EdgeFlowState.SUBSTEPS, "centralflow": CentralFlowState.SUBSTEPS}.get(self.cfg.optimizer, 1)
+        return {"edgeflow": EdgeFlowState.SUBSTEPS, "fastflow": FastFlowState.SUBSTEPS, "centralflow": CentralFlowState.SUBSTEPS}.get(self.cfg.optimizer, 1)
+
+    @property
+    def smooth_plots(self) -> bool:
+        """Whether the plots EMA-smooth the lines in step time (not for the flows, which do not oscillate)"""
+        return self.substeps == 1 and self.cfg.optimizer not in ("mixedflow", "fastflow")
 
     @property
     def steps(self) -> tuple[int, int]:
@@ -146,24 +152,12 @@ class Experiment:
             raise click.UsageError(f"no learning rate in {self.dir / 'config.json'}: run experiments/tune_lr.py first")
         schedule = LRSchedule(cfg.lr, kind=cfg.lr_schedule, warmup=cfg.warmup * self.substeps, n_steps=cfg.n_steps * self.substeps)
         params = {k: p.detach().clone() for k, p in self.model.named_parameters()}
-        if cfg.optimizer == "adam":
-            return AdamState(params=params, lr=schedule, wd=cfg.weight_decay)
-        if cfg.optimizer == "momentum":
-            return SGDMomentumState(params=params, lr=schedule, wd=cfg.weight_decay)
-        if cfg.optimizer == "sharpness":
-            return SharpnessState(params=params, lr=schedule, wd=cfg.weight_decay)
-        if cfg.optimizer == "newton":
-            return NewtonState(params=params, lr=schedule, wd=cfg.weight_decay)
-        if cfg.optimizer == "edgeflow":
-            return EdgeFlowState(params=params, lr=schedule, wd=cfg.weight_decay)
-        if cfg.optimizer == "centralflow":
-            return CentralFlowState(params=params, lr=schedule, wd=cfg.weight_decay, compile=self.compile)
-        if cfg.optimizer == "heun":
-            return HeunState(params=params, lr=schedule, wd=cfg.weight_decay)
-        if cfg.optimizer == "noisysgd":
-            return NoisySGDState(params=params, lr=schedule, wd=cfg.weight_decay)
-        assert cfg.optimizer == "sgd", cfg.optimizer
-        return SGDState(params=params, lr=schedule, wd=cfg.weight_decay)
+        compile_kwargs = {"compile": self.compile} if cfg.optimizer == "centralflow" else {}
+        return {
+            "adam": AdamState, "momentum": SGDMomentumState, "sharpness": SharpnessState,
+            "newton": NewtonState, "edgeflow": EdgeFlowState, "centralflow": CentralFlowState,
+            "mixedflow": MixedFlowState, "fastflow": FastFlowState, "sgd": SGDState,
+        }[cfg.optimizer](params=params, lr=schedule, wd=cfg.weight_decay, **compile_kwargs)
 
     @cached_property
     def objective(self) -> Objective:
@@ -228,7 +222,7 @@ def main():
 @click.option("--n-train", type=int, default=None, help="train on a random subset of this many examples (default: all)")
 @click.option("--n-classes", type=int, default=None, help="keep only the first this many classes, train and test (default: all)")
 @click.option("--batch-size", type=int, default=128, show_default=True)
-@click.option("--optimizer", type=click.Choice(["sgd", "momentum", "adam", "sharpness", "newton", "edgeflow", "centralflow", "heun", "noisysgd"]), default="sgd", show_default=True, help="sharpness: SGD with the step size lr * 2 / sharpness; edgeflow: Edge Flow with GD learning rate lr; centralflow: the central flow of GD with learning rate lr (logs its own top eigenvalues); heun: 2-stage Runge-Kutta on the gradient flow; noisysgd: SGD with the gradient at Gaussian-perturbed params")
+@click.option("--optimizer", type=click.Choice(["sgd", "momentum", "adam", "sharpness", "newton", "edgeflow", "centralflow", "mixedflow", "fastflow"]), default="sgd", show_default=True, help="sharpness: SGD with the step size lr * 2 / sharpness; edgeflow: Edge Flow with GD learning rate lr; centralflow: the central flow of GD with learning rate lr (logs its own top eigenvalues); mixedflow: the central flow by finite differences on the top eigenvectors (one power iteration per step); fastflow: the same with Edge Flow's oscillation vectors and the SDCP only on the curvatures along them")
 @click.option("--lr", type=float, default=None, help="learning rate (default: set by experiments/tune_lr.py)")
 @click.option("--lr-schedule", type=click.Choice(LR_SCHEDULES), default="constant", show_default=True, help=f"cosine: from lr to {LRSchedule.FINAL_FRACTION:g} lr at n_steps")
 @click.option("--warmup", type=int, default=0, show_default=True, help="linear warmup of the lr over this many steps")
@@ -267,7 +261,7 @@ def train(exp_dir, device, compile, force, num_top_eigs, num_neg_eigs, eig_every
     exp = Experiment(exp_dir, device, compile)
     full_dir = exp_dir / "full_model"
     start, n_steps = exp.steps
-    logger = Logger(exp.name, step_scale=exp.substeps, smooth=exp.cfg.optimizer not in ["centralflow", "edgeflow"])
+    logger = Logger(exp.name, step_scale=exp.substeps, smooth=exp.smooth_plots)
     if force:
         shutil.rmtree(full_dir / "checkpoints", ignore_errors=True)
         (full_dir / "final.pt").unlink(missing_ok=True)

@@ -75,7 +75,7 @@ def replot_experiment(exp_dir: Path, yscale: str | None, log_derivative: bool, s
     eigs = torch.load(exp_dir / "full_model" / "metrics.pt", weights_only=True) if (exp_dir / "full_model" / "metrics.pt").exists() else {}
     common = dict(eigs=eigs, eos=exp.init_state.stability_threshold, yscale=yscale, log_derivative=log_derivative, step_scale=exp.substeps,
                   steps=None if steps is None else (steps[0] * exp.substeps, steps[1] * exp.substeps))
-    for sub, name, smooth in (("full_model", exp.name, exp.cfg.optimizer not in ("centralflow", "edgeflow")),
+    for sub, name, smooth in (("full_model", exp.name, exp.smooth_plots),
                               ("magic", f"MAGIC: df/ds_t and df/dw_t; {exp.name}", False)):
         if (exp_dir / sub / "metrics.pt").exists():
             replot(exp_dir / sub / "metrics.pt", name, smooth=smooth, **common)

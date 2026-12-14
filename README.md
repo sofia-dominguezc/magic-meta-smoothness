@@ -65,7 +65,7 @@ DIR/
 └── evaluation/                 # scatter plots, results.json (CCC, Spearman, TLS slope)
 ```
 
-Steps are counted in **optimizer steps**. Edge flow and central flow take `SUBSTEPS = 4` optimizer steps per config step,
+Steps are counted in **optimizer steps**. The central flow takes `SUBSTEPS = 4` optimizer steps per config step,
 so a central-flow run with `--n-steps 1000` has checkpoints numbered up to 4000.
 
 ## Optimizers
@@ -76,10 +76,9 @@ vector-Jacobian product for MAGIC:
 | name | what it is |
 |---|---|
 | `sgd`, `momentum`, `adam` | the usual first-order optimizers (full batch when `--batch-size` ≥ `--n-train`) |
-| `heun` | Heun's method (2-stage Runge–Kutta) on gradient flow |
 | `sharpness` | GD with step size $\eta \cdot 2 / \text{sharpness}$ |
 | `newton` | damped Newton, $(H + \text{shift}\, I)^{-1}$ times the gradient |
-| `edgeflow` | Edge Flow: averages the gradient at $\theta \pm \epsilon\, v$ along the top eigenvector $v$, with $\epsilon$ growing while the sharpness exceeds $2/\eta$ |
+| `edgeflow` | Edge Flow: averages the gradient at $\theta \pm \epsilon\, v$ along the top eigenvectors $v$ (a power iteration on finite differences of gradients), with the oscillation $\epsilon$ growing while the sharpness exceeds $2/\eta$ |
 | `centralflow` | the central flow: LOBPCG for the top Hessian eigenpairs every step, third derivatives and a small semidefinite complementarity problem once eigenvalues are critical. Its exact adjoint includes the eigenvectors' derivative (MINRES). |
 
 ## Code map
@@ -89,7 +88,7 @@ vector-Jacobian product for MAGIC:
 | [main.py](main.py) | the CLI (`new`, `train`, `retrain`, `magic`) and `Experiment`, which builds everything from `config.json` |
 | [src/magic.py](src/magic.py) | `Magic`: the training loop, checkpoint replay, and the backward pass; `TrainLog`: training with logging |
 | [src/objective.py](src/objective.py) | the loss as a function of the params; Hessian-vector products; eval-set gradients |
-| [src/optimizers.py](src/optimizers.py) | `OptimState` and the first-order optimizers (incl. `EdgeFlowState`: Hessian-vector products by finite differences of gradients), the learning-rate schedule |
+| [src/optimizers.py](src/optimizers.py) | `OptimState` and the first-order optimizers (incl. `EdgeFlowState` and `MixedFlowState`: Hessian-vector products by finite differences of gradients), the learning-rate schedule |
 | [src/second_order.py](src/second_order.py) | optimizers that use Hessians: `SharpnessState`, `NewtonState`, `CentralFlowState` |
 | [src/lobpcg.py](src/lobpcg.py), [src/minres.py](src/minres.py), [src/sdcp.py](src/sdcp.py) | eigensolver, linear solver, and the small dense complementarity solver (with its implicit derivative) |
 | [src/models.py](src/models.py), [src/data.py](src/data.py) | μP models (MLP, CNN/ResNet, ViT); datasets (MNIST, CIFAR-10, a synthetic majority task), subsets and loaders |
