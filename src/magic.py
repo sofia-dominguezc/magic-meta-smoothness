@@ -150,7 +150,7 @@ class Magic:
         if weights is not None:
             weights = weights.to(self.device, non_blocking=True)
         forward_fn = self.objective.forward
-        if self.compile and not second_order:
+        if self.compile and not second_order and not getattr(state, "VMAPPED", False):  # (a vmapped state compiles its own forward)
             forward_fn = torch.compile(forward_fn)
 
         for t in tqdm(range(start, start + n_steps), disable=not pbar, desc="train"):

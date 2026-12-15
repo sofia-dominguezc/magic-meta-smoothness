@@ -16,6 +16,7 @@ def torch_lobpcg(
 ) -> tuple[Tensor, Tensor, int]:
     """Finds the top k eigenvalues/eigenvectors of the n x n linear operator A.
     A is applied to the residuals only (k columns at the start, then k per iteration): A X and A P follow by linearity.
+    An X that has already converged after its Rayleigh-Ritz step is returned with 0 iterations (k columns of A in all).
 
     Args:
       A (Callable: Array -> Array): function representing an [n x n] linear operator.
@@ -30,7 +31,7 @@ def torch_lobpcg(
     Returns:
       top eigenvalues [k]
       top eigenvectors [n x k]
-      number of iterations run (max_iter if it didn't converge)
+      number of iterations run (0: the initial X had converged; max_iter if it didn't converge)
     """
     n, k = X.shape
 
@@ -41,10 +42,12 @@ def torch_lobpcg(
 
     X = _orthonormalize(X)
     AX = A(X)
-    theta = torch.sum(X * AX, dim=0)
+    gram = X.T @ AX
+    theta, Q = _eigh_ascending((gram + gram.T) / 2)  # Rayleigh-Ritz on X alone: a good enough X takes 0 iterations
+    X, AX = X @ Q, AX @ Q
     R = AX - theta * X
     P = AP = X[:, :0]
-    converged = 0
+    converged = _n_converged(R, AX, theta, rtol)
     n_iter = 0
     while converged < k and n_iter < max_iter:
         n_iter += 1
@@ -61,9 +64,13 @@ def torch_lobpcg(
         normP = torch.where(normP == 0, 1.0, normP)
         X, P, AX, AP = X / normX, P / normP, A_XPR @ B / normX, A_XPR @ C / normP
         R = AX - theta[None, :] * X
-        resid_norms = torch.linalg.norm(R, ord=2, dim=0)
-        converged = torch.sum(resid_norms < rtol * (torch.linalg.norm(AX, ord=2, dim=0) + theta.abs()))
+        converged = _n_converged(R, AX, theta, rtol)
     return theta, X, n_iter
+
+
+def _n_converged(R, AX, theta, rtol):
+    """The number of columns whose residual is below rtol * (||A x_i|| + |theta_i|)"""
+    return torch.sum(torch.linalg.norm(R, ord=2, dim=0) < rtol * (torch.linalg.norm(AX, ord=2, dim=0) + theta.abs()))
 
 
 def _project_out(basis, U):

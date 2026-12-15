@@ -123,11 +123,10 @@ def profile_flows(exp_dir: Path, tag: str | None, ks: str, steps: int, eig_iters
     out_of_memory = False
     for name, cls in OPTIMIZERS.items():
         for k in k_list:
-            if (name == "gd" and k > 0) or (name == "edgeflow" and k == 0):
+            if (name == "gd" and k > 0) or (name == "edgeflow" and k != 1):
                 continue
             fresh = {n: p.clone() for n, p in params.items()}
             if name == "edgeflow":
-                EdgeFlowState.N_EIGS = k
                 state = cls(params=fresh, lr=lr, wd=cfg.weight_decay)
             elif name == "gd":
                 state = cls(params=fresh, lr=lr, wd=cfg.weight_decay)

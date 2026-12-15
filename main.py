@@ -13,7 +13,7 @@ A saved state (*.pt below) is {"step", "state": asdict(OptimState)} (`Experiment
                     from it until its step is the last one; checkpoints/<t>.pt (`train --checkpoint-every`): the states `magic`
                     replays from; metrics.pt + metrics.png: the logs up to final.pt
   DIR/retrained/    one dir per retrained model, created when its training starts: perturbation.pt = {weights [N], kind, alpha},
-                    final.pt
+                    final.pt, with "log" = {"ema"}: the EMA of its params (`retrain --ema-decay`)
   DIR/magic/        one dir per eval set: linearization.pt = {indices [n] (test examples), output f, d_weights df/dw [N]};
                     metrics.pt + metrics.png: f(s_t), |df/ds_t| and |df/dw_t| of the last `magic` call; resume.pt: df/ds_t and
                     df/dw at the last checkpoint a killed `magic` reached, which the next `magic` of the same eval sets continues from
@@ -30,7 +30,7 @@ import shutil
 import click
 from pathlib import Path
 import matplotlib.pyplot as plt
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from functools import cached_property
 
 import torch
@@ -117,12 +117,13 @@ class Experiment:
     @property
     def substeps(self) -> int:
         """Optimizer steps per step of the config"""
-        return {"edgeflow": EdgeFlowState.SUBSTEPS, "fastflow": FastFlowState.SUBSTEPS, "centralflow": CentralFlowState.SUBSTEPS}.get(self.cfg.optimizer, 1)
+        flows = {"edgeflow": EdgeFlowState, "fastflow": FastFlowState, "centralflow": CentralFlowState, "mixedflow": MixedFlowState}
+        return flows[self.cfg.optimizer].SUBSTEPS if self.cfg.optimizer in flows else 1
 
     @property
     def smooth_plots(self) -> bool:
         """Whether the plots EMA-smooth the lines in step time (not for the flows, which do not oscillate)"""
-        return self.substeps == 1 and self.cfg.optimizer not in ("mixedflow", "fastflow")
+        return "flow" not in self.cfg.optimizer
 
     @property
     def steps(self) -> tuple[int, int]:
@@ -152,12 +153,16 @@ class Experiment:
             raise click.UsageError(f"no learning rate in {self.dir / 'config.json'}: run experiments/tune_lr.py first")
         schedule = LRSchedule(cfg.lr, kind=cfg.lr_schedule, warmup=cfg.warmup * self.substeps, n_steps=cfg.n_steps * self.substeps)
         params = {k: p.detach().clone() for k, p in self.model.named_parameters()}
-        compile_kwargs = {"compile": self.compile} if cfg.optimizer == "centralflow" else {}
-        return {
+        optimizers = {
             "adam": AdamState, "momentum": SGDMomentumState, "sharpness": SharpnessState,
             "newton": NewtonState, "edgeflow": EdgeFlowState, "centralflow": CentralFlowState,
             "mixedflow": MixedFlowState, "fastflow": FastFlowState, "sgd": SGDState,
-        }[cfg.optimizer](params=params, lr=schedule, wd=cfg.weight_decay, **compile_kwargs)
+        }
+        return optimizers[cfg.optimizer](params=params, lr=schedule, wd=cfg.weight_decay, **self._compile_kwargs(optimizers[cfg.optimizer]))
+
+    def _compile_kwargs(self, state_type: type[OptimState]) -> dict[str, bool]:
+        """`compile` for the states that compile their own derivatives"""
+        return {"compile": self.compile} if any(f.name == "compile" for f in fields(state_type)) else {}
 
     @cached_property
     def objective(self) -> Objective:
@@ -187,7 +192,7 @@ class Experiment:
 
     def build_state(self, saved: dict) -> OptimState:
         """The state saved as `asdict(state)`"""
-        return type(self.init_state)(**saved | ({"compile": self.compile} if "compile" in saved else {}))
+        return type(self.init_state)(**saved | self._compile_kwargs(type(self.init_state)))
 
     def load_state(self, path: Path) -> OptimState:
         return self.build_state(torch.load(path, weights_only=True)["state"])
@@ -222,7 +227,7 @@ def main():
 @click.option("--n-train", type=int, default=None, help="train on a random subset of this many examples (default: all)")
 @click.option("--n-classes", type=int, default=None, help="keep only the first this many classes, train and test (default: all)")
 @click.option("--batch-size", type=int, default=128, show_default=True)
-@click.option("--optimizer", type=click.Choice(["sgd", "momentum", "adam", "sharpness", "newton", "edgeflow", "centralflow", "mixedflow", "fastflow"]), default="sgd", show_default=True, help="sharpness: SGD with the step size lr * 2 / sharpness; edgeflow: Edge Flow with GD learning rate lr; centralflow: the central flow of GD with learning rate lr (logs its own top eigenvalues); mixedflow: the central flow by finite differences on the top eigenvectors (one power iteration per step); fastflow: the same with Edge Flow's oscillation vectors and the SDCP only on the curvatures along them")
+@click.option("--optimizer", type=click.Choice(["sgd", "momentum", "adam", "sharpness", "newton", "edgeflow", "centralflow", "mixedflow", "fastflow"]), default="sgd", show_default=True, help="sharpness: SGD with the step size lr * 2 / sharpness; edgeflow: the central flow on one eigenvector, by finite differences at the previous step's oscillation; centralflow: the central flow of GD with learning rate lr (logs its own top eigenvalues); mixedflow: the central flow by finite differences on the top eigenvectors (one power iteration per step); fastflow: mixedflow without the pairs, each eigenvalue capped 5% below the previous one")
 @click.option("--lr", type=float, default=None, help="learning rate (default: set by experiments/tune_lr.py)")
 @click.option("--lr-schedule", type=click.Choice(LR_SCHEDULES), default="constant", show_default=True, help=f"cosine: from lr to {LRSchedule.FINAL_FRACTION:g} lr at n_steps")
 @click.option("--warmup", type=int, default=0, show_default=True, help="linear warmup of the lr over this many steps")
@@ -306,7 +311,8 @@ def train(exp_dir, device, compile, force, num_top_eigs, num_neg_eigs, eig_every
 @click.option("--kind", type=click.Choice(["drop", "randn"]), default="randn", show_default=True)
 @click.option("--alpha", "alphas", type=float, multiple=True, default=[0.05], show_default=True, help="size of the perturbation (repeatable)")
 @click.option("--n-subsets", type=int, default=10, show_default=True, help="perturbed models per alpha (indices 0, ..., n-1)")
-def retrain(exp_dir, device, compile, kind, alphas, n_subsets):
+@click.option("--ema-decay", type=float, default=0.9, show_default=True, help="decay of the EMA of the params saved with each model (like `train`)")
+def retrain(exp_dir, device, compile, kind, alphas, n_subsets, ema_decay):
     exp = Experiment(exp_dir, device, compile)
     start, n_steps = exp.steps
     for alpha in alphas:
@@ -321,8 +327,10 @@ def retrain(exp_dir, device, compile, kind, alphas, n_subsets):
             weights = exp.train_ds.weights(kind, alpha, index=index)
             torch.save({"weights": weights, "kind": kind, "alpha": alpha}, run_dir / "perturbation.pt")
             click.echo(f"training {run_dir}")
-            final = exp.magic.train(exp.start_state, n_steps=n_steps, start=start, weights=weights)
-            exp.save_state(run_dir / "final.pt", final, start + n_steps)
+            ema = None
+            for _, final, *_ in exp.magic.train.trace(exp.start_state, n_steps=n_steps, start=start, weights=weights):
+                ema = final.params if ema is None else {k: p + ema_decay * (ema[k] - p) for k, p in final.params.items()}
+            exp.save_state(run_dir / "final.pt", final, start + n_steps, log={"ema": to_device(ema, "cpu")})
 
 
 def plot_examples(exp: Experiment, subset_dir: Path, k: int = 5):

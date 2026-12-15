@@ -71,27 +71,34 @@ def test_replay_reconstructs_training(n_steps, passes):
             assert torch.equal(x, y)
 
 
+@pytest.mark.parametrize("optimizer", ["edgeflow", "approxflow", "fastflow"])
+def test_vmapped_points_match_one_at_a_time(optimizer, float64, monkeypatch):
+    """`VMAPPED` changes neither the trained state nor MAGIC's df/dw"""
+    magic, _, test_loader, state = setup(optimizer)
+    eval_sets = [test_loader.dataset.examples(torch.arange(10))]
+    results = []
+    for vmapped in (False, True):
+        monkeypatch.setattr(type(state), "VMAPPED", vmapped)
+        results.append((magic.train(state, n_steps=5, pbar=False), backprop(magic, state, 5, eval_sets)[1]))
+    finals, d_weights = zip(*results)
+    for one_at_a_time, vmapped in zip(*finals):
+        torch.testing.assert_close(one_at_a_time, vmapped)
+    torch.testing.assert_close(*d_weights)
+
+
 @pytest.mark.parametrize("optimizer", ["sgd", "momentum", "adam", "sharpness", "edgeflow", "approxflow", "fastflow"])
 def test_magic_matches_autograd_through_training(optimizer, float64):
     """MAGIC's df/dw must equal autograd through the whole unrolled training (for the sharpness step: through the
     Rayleigh quotient of the detached eigenvector, the same expression)."""
     magic, train_ds, test_loader, state = setup(optimizer)
     n_steps, eval_sets = 11, [torch.arange(10), torch.arange(20, 50)]
-    if optimizer == "approxflow":  # above the edge: the oscillation is on for some steps
+    if optimizer in ("edgeflow", "approxflow", "fastflow"):  # above the edge: the oscillation is on for some steps
         X, Y, _ = magic.loader.get_batch(0)
         sharpness = hessian_eigs(magic.objective.hvp_fn(state.params, X, Y), {k: u[0] for k, u in state.eigvecs.items()}, batched=False, rtol=1e-8)[0]
         state = replace(state, lr=LRSchedule(2.5 / sharpness.item()))
         states = [s for _, s, *_ in magic.train.trace(state, n_steps=n_steps, pbar=False)]
         oscillation = [s.stats["oscillation/1"].item() for s in states[1:]]
         assert max(oscillation) > 1e-2 and min(oscillation) == 0, oscillation
-    if optimizer == "fastflow":  # above the edge: the oscillation is on for some steps
-        X, Y, _ = magic.loader.get_batch(0)
-        top_eigvec = {k: u[0] for k, u in state.eigvecs.items()}
-        sharpness = hessian_eigs(magic.objective.hvp_fn(state.params, X, Y), top_eigvec, batched=False, rtol=1e-8)[0]
-        state = replace(state, lr=LRSchedule(2.5 / sharpness.item()))
-        states = [s for _, s, *_ in magic.train.trace(state, n_steps=n_steps, pbar=False)]
-        oscillation = [s.stats["oscillation/1"].item() for s in states[1:]]
-        assert max(oscillation) > FastFlowState.MIN_EPS and min(oscillation) == 0, oscillation
     outputs, d_weights = backprop(magic, state, n_steps, [test_loader.dataset.examples(idx) for idx in eval_sets])
 
     w = torch.ones(len(train_ds), requires_grad=True)
