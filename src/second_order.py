@@ -94,6 +94,10 @@ class SecondOrderState(OptimState):
     def _update(self, t: int, grads: dict[str, Tensor], create_graph: bool = False) -> Self:
         raise NotImplementedError
 
+    def vjp(self, t: int, forward_fn: Forward, weights: Tensor, next_state: OptimState | None = None) -> Pullback:
+        """Autograd through the step"""
+        return self._pullback(self.step(t, forward_fn, weights, create_graph=True)[0], weights)
+
     @property
     def stability_threshold(self) -> float:
         return 2.0

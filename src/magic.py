@@ -178,14 +178,14 @@ class Magic:
         self, init_state: OptimState, *, n_steps: int, start: int = 0, passes: int = 2, pbar: bool = True
     ) -> Iterator[OptimState]:
         """Reconstruct the states [start, start + n_steps] in reverse order
-        Cost: `passes` trainings. Memory: `passes * n_steps^(1/passes)` states.
+        Cost: `passes` trainings. Memory: `passes * n_steps^(1/passes)` states, on the device.
         """
         if n_steps == 0:
             yield init_state
             return
         chunk_size = math.ceil(n_steps ** ((passes - 1) / passes))
         checkpoints = [
-            state.apply(lambda t: t.to("cpu", copy=True))
+            state
             for t, state, *_ in self.train.trace(init_state, n_steps=n_steps, start=start, pbar=pbar)
             if (t - start) % chunk_size == 0 or t == start + n_steps
         ]

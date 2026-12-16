@@ -87,7 +87,7 @@ def test_start_and_randn(tmp_path, float64):
         result = runner.invoke(main, args, catch_exceptions=False)
         assert result.exit_code == 0, result.output
     final = torch.load(tmp_path / "full_model" / "final.pt", weights_only=True)
-    assert set(final) == {"step", "state", "log"} and final["step"] == 12 and set(final["state"]) == {"params", "lr", "wd", "stats"}
+    assert set(final) == {"step", "state", "log"} and final["step"] == 12 and set(final["state"]) == {"params", "lr", "wd", "compile", "stats"}
     logged = torch.load(tmp_path / "full_model" / "metrics.pt", weights_only=True)
     assert "tangent_norm" in logged and logged["loss"]["step"][0] == 6 and "test_loss" not in logged
     assert logged["grad_hess/vHv"]["step"].tolist() == [6, 9] and all(torch.isfinite(logged[f"{v}_hess/{k}"]["value"]).all() for v in ("grad", "tangent", "ema") for k in ("Hv", "vHv"))
@@ -118,7 +118,7 @@ def test_sharpness(tmp_path, float64):
         result = runner.invoke(main, args, catch_exceptions=False)
         assert result.exit_code == 0, result.output
     final = torch.load(tmp_path / "full_model" / "final.pt", weights_only=True)["state"]
-    assert set(final) == {"params", "lr", "wd", "eigvec", "stats"} and torch.isfinite(final["stats"]["eig/1"])
+    assert set(final) == {"params", "lr", "wd", "compile", "eigvec", "stats"} and torch.isfinite(final["stats"]["eig/1"])
     lin = torch.load(tmp_path / "magic" / "5_examples_0" / "linearization.pt", weights_only=True)
     assert torch.isfinite(lin["d_weights"]).all() and (lin["d_weights"] != 0).any()
     full_metrics = torch.load(tmp_path / "full_model" / "metrics.pt", weights_only=True)
@@ -190,7 +190,7 @@ def test_newton(tmp_path, float64):
         result = runner.invoke(main, args, catch_exceptions=False)
         assert result.exit_code == 0, result.output
     final = torch.load(tmp_path / "full_model" / "final.pt", weights_only=True)["state"]
-    assert set(final) == {"params", "lr", "wd", "damping", "rtol", "newton", "eigvec", "stats"}
+    assert set(final) == {"params", "lr", "wd", "compile", "damping", "rtol", "newton", "eigvec", "stats"}
     assert final["damping"] == 0.1 and 0 < final["stats"]["newton_iters"] < 100 and torch.isfinite(final["stats"]["residual"])  # converged
     lin = torch.load(tmp_path / "magic" / "5_examples_0" / "linearization.pt", weights_only=True)
     assert torch.isfinite(lin["d_weights"]).all() and (lin["d_weights"] != 0).any()

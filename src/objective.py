@@ -9,6 +9,8 @@ from torch import Tensor, nn
 import torch.nn.functional as F
 from torch.func import functional_call, grad, jvp, vmap
 
+torch.backends.cudnn.allow_tf32 = False  # (on by default: A100 / L4 convolutions at ~1e-3 precision, too noisy for the finite differences)
+
 
 class LossFn(Protocol):
     """out: [B, C], int labels: [B] -> per-example loss: [B]"""
@@ -98,8 +100,9 @@ class Objective:
     ) -> tuple[Tensor, Tensor]:
         """The model on a batch: (mean loss, with the example `weights` [B] if given; outputs [B, C])"""
         losses, out = self.example_losses(params, X, Y)
-        # (a dot product: `(weights * losses).mean()` doesn't torch.compile under nested forward mode)
-        return losses.mean() if weights is None else torch.dot(weights, losses) / len(losses), out
+        # (a dot product: `(weights * losses).mean()` doesn't torch.compile under nested forward mode; the weights divided, not the
+        # loss: under vmap its tangent meets the zero tangent of the Python number, a CPU scalar that breaks inductor's constant folding)
+        return losses.mean() if weights is None else torch.dot(weights / len(losses), losses), out
 
     @torch.no_grad()
     def eval_loss(self, params: dict[str, Tensor], batches: Iterable[tuple[Tensor, Tensor]]) -> tuple[Tensor, dict[str, Tensor]]:

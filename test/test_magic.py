@@ -9,7 +9,7 @@ from src.objective import cross_entropy, Objective
 from src.lobpcg import hessian_eigs
 from src.magic import Magic, TrainLog
 from src.models import MLP, Linear, ResNet, SimpleCNN, ViT
-from src.optimizers import AdamState, FastFlowState, MixedFlowState, EdgeFlowState, LRSchedule, SGDMomentumState, SGDState
+from src.optimizers import AdamState, FastFlowState, MixedFlowState, EdgeFlowState, LRSchedule, SGDMomentumState, SGDState, StaggeredFlowState
 from src.second_order import CentralFlowState, NewtonState, SharpnessState
 from src.logging import Logger, l2_norm
 
@@ -32,6 +32,8 @@ def setup(optimizer: str, **kwargs):
         state = MixedFlowState(params=params, lr=LRSchedule(1.0), wd=0.01)
     elif optimizer == "fastflow":
         state = FastFlowState(params=params, lr=LRSchedule(1.0), wd=0.01)
+    elif optimizer == "staggeredflow":
+        state = StaggeredFlowState(params=params, lr=LRSchedule(1.0), wd=0.01)
     elif optimizer == "centralflow":  # 4 warm-start vectors: several critical eigenvalues found at the first step (not one per step)
         eigvecs = {k: torch.randn(4, *p.shape, generator=torch.Generator().manual_seed(0), dtype=p.dtype) for k, p in params.items()}
         state = CentralFlowState(params=params, lr=LRSchedule(1.0), wd=0.01, eigvecs=eigvecs)
@@ -71,7 +73,7 @@ def test_replay_reconstructs_training(n_steps, passes):
             assert torch.equal(x, y)
 
 
-@pytest.mark.parametrize("optimizer", ["edgeflow", "approxflow", "fastflow"])
+@pytest.mark.parametrize("optimizer", ["edgeflow", "approxflow", "fastflow", "staggeredflow"])
 def test_vmapped_points_match_one_at_a_time(optimizer, float64, monkeypatch):
     """`VMAPPED` changes neither the trained state nor MAGIC's df/dw"""
     magic, _, test_loader, state = setup(optimizer)
@@ -86,13 +88,13 @@ def test_vmapped_points_match_one_at_a_time(optimizer, float64, monkeypatch):
     torch.testing.assert_close(*d_weights)
 
 
-@pytest.mark.parametrize("optimizer", ["sgd", "momentum", "adam", "sharpness", "edgeflow", "approxflow", "fastflow"])
+@pytest.mark.parametrize("optimizer", ["sgd", "momentum", "adam", "sharpness", "edgeflow", "approxflow", "fastflow", "staggeredflow"])
 def test_magic_matches_autograd_through_training(optimizer, float64):
     """MAGIC's df/dw must equal autograd through the whole unrolled training (for the sharpness step: through the
     Rayleigh quotient of the detached eigenvector, the same expression)."""
     magic, train_ds, test_loader, state = setup(optimizer)
     n_steps, eval_sets = 11, [torch.arange(10), torch.arange(20, 50)]
-    if optimizer in ("edgeflow", "approxflow", "fastflow"):  # above the edge: the oscillation is on for some steps
+    if optimizer in ("edgeflow", "approxflow", "fastflow", "staggeredflow"):  # above the edge: the oscillation is on for some steps
         X, Y, _ = magic.loader.get_batch(0)
         sharpness = hessian_eigs(magic.objective.hvp_fn(state.params, X, Y), {k: u[0] for k, u in state.eigvecs.items()}, batched=False, rtol=1e-8)[0]
         state = replace(state, lr=LRSchedule(2.5 / sharpness.item()))

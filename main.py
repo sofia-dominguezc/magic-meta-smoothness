@@ -40,7 +40,7 @@ from src.data import DATASETS, Dataset, Images, Loader
 from src.magic import Magic, TrainLog, to_device
 from src.objective import LOSSES, Objective
 from src.models import MODELS
-from src.optimizers import AdamState, EdgeFlowState, LRSchedule, OptimState, SGDMomentumState, SGDState, MixedFlowState, FastFlowState
+from src.optimizers import AdamState, EdgeFlowState, LRSchedule, OptimState, SGDMomentumState, SGDState, MixedFlowState, FastFlowState, StaggeredFlowState
 from src.second_order import CentralFlowState, NewtonState, SharpnessState
 from src.logging import Logger, fig_title
 
@@ -57,7 +57,7 @@ class ExperimentConfig:
     n_train: int | None = None  # train on a random subset of this many examples (seeded by data_seed; None: all)
     n_classes: int | None = None  # keep only the first this many classes of the dataset, train and test (None: all)
     batch_size: int = 32
-    optimizer: str = "sgd"  # sgd, momentum, adam, sharpness (SGD with the step size lr / top Hessian eigenvalue), newton, edgeflow, centralflow, mixedflow or fastflow
+    optimizer: str = "sgd"  # sgd, momentum, adam, sharpness (SGD with the step size lr / top Hessian eigenvalue), newton, edgeflow, centralflow, mixedflow, fastflow or staggeredflow
     lr: float | None = None
     lr_schedule: str = "constant"  # or cosine, after `warmup` linear steps (models.LRSchedule)
     warmup: int = 0
@@ -117,7 +117,7 @@ class Experiment:
     @property
     def substeps(self) -> int:
         """Optimizer steps per step of the config"""
-        flows = {"edgeflow": EdgeFlowState, "fastflow": FastFlowState, "centralflow": CentralFlowState, "mixedflow": MixedFlowState}
+        flows = {"edgeflow": EdgeFlowState, "fastflow": FastFlowState, "centralflow": CentralFlowState, "mixedflow": MixedFlowState, "staggeredflow": StaggeredFlowState}
         return flows[self.cfg.optimizer].SUBSTEPS if self.cfg.optimizer in flows else 1
 
     @property
@@ -156,7 +156,7 @@ class Experiment:
         optimizers = {
             "adam": AdamState, "momentum": SGDMomentumState, "sharpness": SharpnessState,
             "newton": NewtonState, "edgeflow": EdgeFlowState, "centralflow": CentralFlowState,
-            "mixedflow": MixedFlowState, "fastflow": FastFlowState, "sgd": SGDState,
+            "mixedflow": MixedFlowState, "fastflow": FastFlowState, "staggeredflow": StaggeredFlowState, "sgd": SGDState,
         }
         return optimizers[cfg.optimizer](params=params, lr=schedule, wd=cfg.weight_decay, **self._compile_kwargs(optimizers[cfg.optimizer]))
 
@@ -206,7 +206,7 @@ class Experiment:
 
 exp_dir = click.argument("exp_dir", type=click.Path(path_type=Path, file_okay=False))
 device_option = click.option("--device", type=str, default="cpu", show_default=True)
-compile_option = click.option("--compile/--no-compile", default=False, help="torch.compile the model forward of the training passes (central flow: its derivatives)")
+compile_option = click.option("--compile/--no-compile", default=False, help="torch.compile the model forward of the training passes and the second backward of magic (central flow: its derivatives)")
 show_option = click.option("--show/--no-show", default=True, help="show the plots")
 
 
@@ -227,7 +227,7 @@ def main():
 @click.option("--n-train", type=int, default=None, help="train on a random subset of this many examples (default: all)")
 @click.option("--n-classes", type=int, default=None, help="keep only the first this many classes, train and test (default: all)")
 @click.option("--batch-size", type=int, default=128, show_default=True)
-@click.option("--optimizer", type=click.Choice(["sgd", "momentum", "adam", "sharpness", "newton", "edgeflow", "centralflow", "mixedflow", "fastflow"]), default="sgd", show_default=True, help="sharpness: SGD with the step size lr * 2 / sharpness; edgeflow: the central flow on one eigenvector, by finite differences at the previous step's oscillation; centralflow: the central flow of GD with learning rate lr (logs its own top eigenvalues); mixedflow: the central flow by finite differences on the top eigenvectors (one power iteration per step); fastflow: mixedflow without the pairs, each eigenvalue capped 5% below the previous one")
+@click.option("--optimizer", type=click.Choice(["sgd", "momentum", "adam", "sharpness", "newton", "edgeflow", "centralflow", "mixedflow", "fastflow", "staggeredflow"]), default="sgd", show_default=True, help="sharpness: SGD with the step size lr * 2 / sharpness; edgeflow: the central flow on one eigenvector, by finite differences at the previous step's oscillation; centralflow: the central flow of GD with learning rate lr (logs its own top eigenvalues); mixedflow: the central flow by finite differences on the top eigenvectors (one power iteration per step); fastflow: mixedflow probed along the oscillation, with one fresh pair per step and the others stored; staggeredflow: mixedflow without the pairs, the first eigenvalue capped at 2 / lr, the second at 1.9 / lr, the third at 1.8 / lr and so on, one more eigenvector tracked each time the last one reaches its cap")
 @click.option("--lr", type=float, default=None, help="learning rate (default: set by experiments/tune_lr.py)")
 @click.option("--lr-schedule", type=click.Choice(LR_SCHEDULES), default="constant", show_default=True, help=f"cosine: from lr to {LRSchedule.FINAL_FRACTION:g} lr at n_steps")
 @click.option("--warmup", type=int, default=0, show_default=True, help="linear warmup of the lr over this many steps")
