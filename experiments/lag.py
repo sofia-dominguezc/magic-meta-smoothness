@@ -5,7 +5,7 @@ compare each vector at step s with itself at the earlier steps t = 0, --every, 2
 
 Outputs in DIR/lag/ (lag.pt and one png per quantity; steps are the config's, the vectors are compared at every substep):
 - gradient.png: the gradient at the params; update.png: the step's direction (params - next params) / step size
-- exact_gradient.png: the gradient with the exact step along the eigvecs (`exact_along`);
+- newton_gradient.png: the gradient with the Newton step along the eigvecs (`newton_along`);
   oscillation_term.png: sum_i variance_i / 2 d(u_i^T H u_i)/d(params) (no line from a step before the edge)
 - eigvec.png, sharpness_grad.png: each tracked eigvec u_i and d(u_i^T H u_i)/d(params), one panel per i
 - crossing.png: the steps each line takes to go below 0.9 and 0.8, against its t, one panel per quantity (triangles: it never
@@ -24,10 +24,10 @@ from torch import Tensor
 
 from main import Experiment
 from src.logging import fig_title
-from src.optimizers import StaggeredFlowState, exact_along
+from src.optimizers import StaggeredFlowState, newton_along
 
 THRESHOLDS = {0.9: "-", 0.8: "--"}  # of `crossing.png`, with their line styles
-LAGGED = ("gradient", "exact_gradient", "oscillation_term", "update", "eigvec", "sharpness_grad")
+LAGGED = ("gradient", "newton_gradient", "oscillation_term", "update", "eigvec", "sharpness_grad")
 
 
 def flat(tensors: dict[str, Tensor], batch_dims: int = 0) -> Tensor:
@@ -93,7 +93,7 @@ class RecordedFlowState(StaggeredFlowState):
         eigvecs = [{name: u[i] for name, u in self.eigvecs.items()} for i in range(k)]
         self.lags.add(t, {
             "gradient": grads[None],
-            "exact_gradient": flat(exact_along(reg_grads, eigvecs, torch.diag(step_size * (curvatures + self.wd))))[None],
+            "newton_gradient": flat(newton_along(reg_grads, eigvecs, step_size * (curvatures + self.wd)))[None],
             "oscillation_term": (variances / 2 @ sharpness_grads)[None],
             "update": (flat(self.params) - flat(stepped.params))[None] / step_size,
             "eigvec": flat(self.eigvecs, 1),

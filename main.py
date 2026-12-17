@@ -38,9 +38,9 @@ from torch import Tensor
 
 from src.data import DATASETS, Dataset, Images, Loader
 from src.magic import Magic, TrainLog, to_device
-from src.objective import LOSSES, Objective
+from src.objective import LOSSES, Objective, allow_tf32
 from src.models import MODELS
-from src.optimizers import AdamState, EdgeFlowState, LRSchedule, OptimState, SGDMomentumState, SGDState, MixedFlowState, FastFlowState, StaggeredFlowState
+from src.optimizers import AdamState, LRSchedule, OptimState, SGDMomentumState, SGDState, StaggeredFlowState
 from src.second_order import CentralFlowState, NewtonState, SharpnessState
 from src.logging import Logger, fig_title
 
@@ -57,17 +57,17 @@ class ExperimentConfig:
     n_train: int | None = None  # train on a random subset of this many examples (seeded by data_seed; None: all)
     n_classes: int | None = None  # keep only the first this many classes of the dataset, train and test (None: all)
     batch_size: int = 32
-    optimizer: str = "sgd"  # sgd, momentum, adam, sharpness (SGD with the step size lr / top Hessian eigenvalue), newton, edgeflow, centralflow, mixedflow, fastflow or staggeredflow
+    optimizer: str = "sgd"  # sgd, momentum, adam, sharpness (SGD with the step size lr / top Hessian eigenvalue), newton, centralflow or staggeredflow
     lr: float | None = None
     lr_schedule: str = "constant"  # or cosine, after `warmup` linear steps (models.LRSchedule)
     warmup: int = 0
     weight_decay: float = 0.0
     n_steps: int = 400  # gradient descent steps (the flows: SUBSTEPS optimizer steps each, see `Experiment.steps`)
     start: int = 0  # train for this many steps before changing weights/logging
-    dtype: str = "fp32"  # or bf16: fp32 states with bfloat16 autocast
+    dtype: str = "fp32"  # or bf16: fp32 states with bfloat16 autocast, tf32: fp32 with TF32 convolutions and matmuls (GPU)
 
 
-DTYPES = ["fp32", "bf16"]
+DTYPES = ["fp32", "bf16", "tf32"]
 LR_SCHEDULES = ["constant", "cosine"]
 
 
@@ -85,6 +85,7 @@ class Experiment:
     def __post_init__(self):
         if self.cfg is None:
             self.cfg = ExperimentConfig(**json.loads((self.dir / "config.json").read_text()))
+        allow_tf32(self.cfg.dtype == "tf32")
 
     @property
     def name(self) -> str:
@@ -117,7 +118,7 @@ class Experiment:
     @property
     def substeps(self) -> int:
         """Optimizer steps per step of the config"""
-        flows = {"edgeflow": EdgeFlowState, "fastflow": FastFlowState, "centralflow": CentralFlowState, "mixedflow": MixedFlowState, "staggeredflow": StaggeredFlowState}
+        flows = {"centralflow": CentralFlowState, "staggeredflow": StaggeredFlowState}
         return flows[self.cfg.optimizer].SUBSTEPS if self.cfg.optimizer in flows else 1
 
     @property
@@ -155,8 +156,7 @@ class Experiment:
         params = {k: p.detach().clone() for k, p in self.model.named_parameters()}
         optimizers = {
             "adam": AdamState, "momentum": SGDMomentumState, "sharpness": SharpnessState,
-            "newton": NewtonState, "edgeflow": EdgeFlowState, "centralflow": CentralFlowState,
-            "mixedflow": MixedFlowState, "fastflow": FastFlowState, "staggeredflow": StaggeredFlowState, "sgd": SGDState,
+            "newton": NewtonState, "centralflow": CentralFlowState, "staggeredflow": StaggeredFlowState, "sgd": SGDState,
         }
         return optimizers[cfg.optimizer](params=params, lr=schedule, wd=cfg.weight_decay, **self._compile_kwargs(optimizers[cfg.optimizer]))
 
@@ -227,14 +227,14 @@ def main():
 @click.option("--n-train", type=int, default=None, help="train on a random subset of this many examples (default: all)")
 @click.option("--n-classes", type=int, default=None, help="keep only the first this many classes, train and test (default: all)")
 @click.option("--batch-size", type=int, default=128, show_default=True)
-@click.option("--optimizer", type=click.Choice(["sgd", "momentum", "adam", "sharpness", "newton", "edgeflow", "centralflow", "mixedflow", "fastflow", "staggeredflow"]), default="sgd", show_default=True, help="sharpness: SGD with the step size lr * 2 / sharpness; edgeflow: the central flow on one eigenvector, by finite differences at the previous step's oscillation; centralflow: the central flow of GD with learning rate lr (logs its own top eigenvalues); mixedflow: the central flow by finite differences on the top eigenvectors (one power iteration per step); fastflow: mixedflow probed along the oscillation, with one fresh pair per step and the others stored; staggeredflow: mixedflow without the pairs, the first eigenvalue capped at 2 / lr, the second at 1.9 / lr, the third at 1.8 / lr and so on, one more eigenvector tracked each time the last one reaches its cap")
+@click.option("--optimizer", type=click.Choice(["sgd", "momentum", "adam", "sharpness", "newton", "centralflow", "staggeredflow"]), default="sgd", show_default=True, help="sharpness: SGD with the step size lr * 2 / sharpness; centralflow: the central flow of GD with learning rate lr (logs its own top eigenvalues); staggeredflow: the central flow by finite differences of gradients on tracked eigenvectors (one power iteration per step), the first eigenvalue capped at 2 / lr, the second at 1.9 / lr, the third at 1.8 / lr and so on, one more eigenvector tracked each time the last one reaches its cap")
 @click.option("--lr", type=float, default=None, help="learning rate (default: set by experiments/tune_lr.py)")
 @click.option("--lr-schedule", type=click.Choice(LR_SCHEDULES), default="constant", show_default=True, help=f"cosine: from lr to {LRSchedule.FINAL_FRACTION:g} lr at n_steps")
 @click.option("--warmup", type=int, default=0, show_default=True, help="linear warmup of the lr over this many steps")
 @click.option("--weight-decay", type=float, default=0.0, show_default=True)
 @click.option("--n-steps", type=int, default=400, show_default=True)
 @click.option("--start", type=int, default=0, show_default=True, help="perturb / differentiate the training weights from this step on (trained on all the data before)")
-@click.option("--dtype", type=click.Choice(DTYPES), default="fp32", show_default=True, help="bf16: fp32 states, model forward in bfloat16")
+@click.option("--dtype", type=click.Choice(DTYPES), default="fp32", show_default=True, help="bf16: fp32 states, model forward in bfloat16; tf32: TF32 convolutions and matmuls on the GPU (fp32: exact ones)")
 def new(exp_dir: Path, **kwargs):
     cfg = ExperimentConfig(**kwargs)
     path = exp_dir / "config.json"

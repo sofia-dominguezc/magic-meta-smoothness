@@ -1,7 +1,6 @@
 """Optimizer states: the model parameters + the optimizer's tensors, and the step on them (`OptimState.step`, a pure function
 of the state and the batch loss, so that MAGIC can differentiate through it), with the learning rate schedule."""
 
-import itertools
 import math
 from dataclasses import dataclass, field, fields, replace
 from functools import partial
@@ -12,7 +11,7 @@ from torch import Tensor
 from torch.func import grad, jvp, vmap
 from torch.utils._pytree import tree_map as tmap
 
-from src.sdcp import diagonal_sdcp, sdcp
+from src.sdcp import diagonal_sdcp
 
 Forward = Callable[[dict[str, Tensor], Tensor | None], tuple[Tensor, Tensor]]  # (params, example weights) -> (batch loss, outputs [B, C])
 StepOutput = tuple[dict[str, Tensor], Tensor, Tensor]  # (grads, loss, outputs)
@@ -46,15 +45,6 @@ def newton_along(direction: dict[str, Tensor], eigvecs: Sequence[dict[str, Tenso
         correction = (1 / decay.clamp_min(1) - 1) * dot(eigvec, direction)
         direction = tmap(lambda d, u: d + correction * u, direction, eigvec)
     return direction
-
-
-def exact_along(direction: dict[str, Tensor], eigvecs: Sequence[dict[str, Tensor]], decays: Tensor) -> dict[str, Tensor]:
-    """`direction` with its component on the eigvecs multiplied by `(1 - exp(-decays)) / decays` (`decays` [k, k] = step size *
-    curvatures): a step along it is the gradient flow's over the step size there"""
-    component = torch.stack([dot(u, direction) for u in eigvecs])
-    scale = torch.linalg.solve(decays, torch.eye(len(decays)).to(decays) - torch.linalg.matrix_exp(-decays))
-    correction = scale @ component - component
-    return tmap(lambda d, *us: d + sum(c * u for c, u in zip(correction, us)), direction, *eigvecs)
 
 
 def stack(vectors: Sequence[dict[str, Tensor]]) -> dict[str, Tensor]:
@@ -106,12 +96,6 @@ def random_like_params(state: "OptimState", n: int | None = None) -> dict[str, T
     g = torch.Generator().manual_seed(0)
     shape = lambda p: p.shape if n is None else (n, *p.shape)
     return {k: torch.randn(shape(p), generator=g, dtype=torch.float32).to(p.device, p.dtype) for k, p in state.params.items()}
-
-
-def random_basis(state: "OptimState") -> dict[str, Tensor]:
-    """Seeded orthonormal vectors like the params {name: [N_EIGS, *shape]}"""
-    noise = random_like_params(state, state.N_EIGS)
-    return stack(gram_schmidt([{k: v[i] for k, v in noise.items()} for i in range(state.N_EIGS)]))
 
 
 @dataclass(frozen=True)
@@ -326,37 +310,34 @@ compiled_points_forward = torch.compile(points_forward)  # (module-level: one ca
 
 
 @dataclass(kw_only=True)
-class PointsState(OptimState):
-    """A step that uses the loss only through its gradients at `_points(t)`.
-    `vjp` reads the gradients `step` stored and keeps no loss graph (`_grads_pullback`).
-    `VMAPPED`: every point in one vmapped call, forward and backward (faster, more memory), not one at a time.
-    """
+class StaggeredFlowState(OptimState):
+    """Central flow on tracked eigenvectors u_i from `2k + 1` gradients (at `p` and `p +- EPS u_i`), no higher derivatives. Eigenvalue i is
+    capped at `2 (1 - GAP i) / lr`, so the oscillation covariance is diagonal on the eigvecs (`diagonal_sdcp`). Starts with one eigvec and
+    tracks one more once the last one oscillates. `vjp` reads the gradients `step` stored and keeps no loss graph."""
 
     VMAPPED: ClassVar[bool] = False
+    EPS: ClassVar[float] = 3e-2  # float32 run used 1e-2, tf32 is best at 3e-2
+    SUBSTEPS: ClassVar[int] = 1
+    GAP: ClassVar[float] = 0.05  # between eigs
+    EMA: ClassVar[float] = 0.9  # of the curvature gradients (0: off)
 
+    eigvecs: dict[str, Tensor] = group(lambda state: stack([normalized(random_like_params(state))]))  # {name: [k, *shape]} orthonormal, k = 1 at the start
+    sigma: dict[str, Tensor] = group(lambda state: {"sigma": next(iter(state.params.values())).new_zeros(1)})  # [k] oscillation std along each eigvec
+    curvature_ema: dict[str, Tensor] = group(  # {name: [k, *shape]} weighted sums of the d(u_i^T H u_i)/d(params); empty without EMA
+        lambda state: {name: p.new_zeros(0, *p.shape) for name, p in state.params.items()} if state.EMA else {}
+    )
+    ema_weight: dict[str, Tensor] = aux(  # {"weight": [k]} total weight of each sum
+        lambda state: {"weight": next(iter(state.params.values())).new_zeros(0)} if state.EMA else {}
+    )
     point_grads: dict[str, Tensor] = aux()  # gradients of the step that returned this state {name: [P, *shape]}
 
-    def _points(self, t: int) -> list[dict[str, Tensor]]:
-        """The params the gradients of step `t` are taken at, attached to the state"""
-        raise NotImplementedError
-
-    def _points_update(self, t: int, point_grads: Sequence[dict[str, Tensor]]) -> Self:
-        """The state after step `t` with the gradients at each point"""
-        raise NotImplementedError
-
-    def _stepped(self, t: int, point_grads: Sequence[dict[str, Tensor]]) -> Self:
-        """`_points_update`, with the gradients stored for `vjp`"""
-        return replace(self._points_update(t, point_grads), point_grads=tmap(torch.detach, stack(point_grads)))
-
     def _point_outputs(self, t: int, forward_fn: Forward, weights: Tensor | None, create_graph: bool = False) -> Iterator[StepOutput]:
-        if self.VMAPPED:
-            yield from self._vmapped_outputs(t, forward_fn, weights, create_graph)
+        """(grads, loss, outputs) at each point"""
+        if not self.VMAPPED:
+            for point in self._points(t):
+                loss, out = forward_fn(point, weights)
+                yield torch.autograd.grad(loss, self.params, create_graph=create_graph), loss, out
             return
-        for point in self._points(t):
-            loss, out = forward_fn(point, weights)
-            yield torch.autograd.grad(loss, self.params, create_graph=create_graph), loss, out
-
-    def _vmapped_outputs(self, t: int, forward_fn: Forward, weights: Tensor | None, create_graph: bool) -> Iterator[StepOutput]:
         points = stack(self._points(t))
         forward = compiled_points_forward if self.compile and not create_graph else points_forward  # (no double backward when compiled)
         losses, outs = forward(forward_fn, points, weights)
@@ -365,10 +346,10 @@ class PointsState(OptimState):
             yield {name: g[i] for name, g in grads.items()}, loss, out
 
     def step(self, t: int, forward_fn: Forward, weights: Tensor | None = None, create_graph: bool = False) -> tuple[Self, *StepOutput]:
-        """The outputs are averaged over the points"""
-        grads, losses, outs = zip(*self._point_outputs(t, forward_fn, weights, create_graph))
-        mean = lambda *values: sum(values) / len(values)
-        return self._stepped(t, grads), tmap(mean, *grads), mean(*losses), mean(*outs)
+        """The outputs are those at `p`"""
+        outputs = list(self._point_outputs(t, forward_fn, weights, create_graph))
+        grads = [point_grads for point_grads, _, _ in outputs]
+        return replace(self._points_update(t, grads), point_grads=tmap(torch.detach, stack(grads))), *outputs[0]
 
     def vjp(self, t: int, forward_fn: Forward, weights: Tensor, next_state: OptimState | None = None) -> Pullback:
         stored = next_state.point_grads if next_state is not None else {}
@@ -388,265 +369,6 @@ class PointsState(OptimState):
         d_points, d_weights = fn(forward_fn, stack(points), weights, stack(d_grads), self.FORWARD_MODE)
         return [{name: d[i] for name, d in d_points.items()} for i in range(len(points))], d_weights
 
-
-@dataclass(kw_only=True)
-class EdgeFlowState(PointsState):
-    """Central flow on one tracked eigenvector u (3 gradients): the points are `p` and `p +- s u`, `s` = the oscillation std of
-    the previous step (floored at MIN_SIGMA); the std solves this step's SDCP, the step along u is the Newton step"""
-
-    VMAPPED: ClassVar[bool] = True
-
-    N_EIGS: ClassVar[int] = 1
-    SUBSTEPS: ClassVar[int] = 1
-    MIN_SIGMA: ClassVar[float] = 1e-2  # floor of the finite-difference offset
-
-    eigvecs: dict[str, Tensor] = group(random_basis)  # {name: [1, *shape]} unit
-    sigma: dict[str, Tensor] = group(lambda state: {"sigma": next(iter(state.params.values())).new_zeros(())})  # oscillation std along u
-
-    def _offset_scale(self) -> Tensor:
-        return self.sigma["sigma"].clamp_min(self.MIN_SIGMA)
-
-    def _points(self, t: int) -> list[dict[str, Tensor]]:
-        """`p`, `p + s u`, `p - s u`"""
-        offset = tmap(lambda u: self._offset_scale() * u[0], self.eigvecs)
-        return [self.params] + [tmap(lambda p, o: p + sign * o, self.params, offset) for sign in (1, -1)]
-
-    def step(self, t: int, forward_fn: Forward, weights: Tensor | None = None, create_graph: bool = False) -> tuple[Self, *StepOutput]:
-        """The outputs are those at `p`"""
-        outputs = list(self._point_outputs(t, forward_fn, weights, create_graph))
-        return self._stepped(t, [grads for grads, _, _ in outputs]), *outputs[0]
-
-    def _points_update(self, t: int, point_grads: Sequence[dict[str, Tensor]]) -> Self:
-        lr, step_size, scale = self.lr(t), self.lr(t) / self.SUBSTEPS, self._offset_scale()
-        grads, plus_grads, minus_grads = point_grads
-        eigvec = {name: u[0] for name, u in self.eigvecs.items()}
-        H_eigvec = tmap(lambda gp, gm: (gp - gm) / (2 * scale), plus_grads, minus_grads)
-        curvature = dot(eigvec, H_eigvec)  # u^T H u
-        curvature_grad = tmap(lambda gp, gm, g: (gp + gm - 2 * g) / scale**2, plus_grads, minus_grads, grads)  # d(u^T H u)/d(params)
-        reg_grads = tmap(lambda p, g: g + self.wd * p, self.params, grads)
-
-        # SDCP on one eigenvalue: the variance that keeps the next curvature at the edge
-        excess = curvature - step_size * dot(curvature_grad, reg_grads) - (2 / lr - self.wd)
-        variance = (excess / (step_size / 2 * dot(curvature_grad, curvature_grad))).clamp_min(0)
-        sigma = variance.clamp_min(1e-30).sqrt()  # (clamp: sqrt differentiable at 0)
-        direction = tmap(lambda g, C_grad: g + variance / 2 * C_grad, reg_grads, curvature_grad)  # of the central flow
-        direction = newton_along(direction, [eigvec], (step_size * (curvature + self.wd))[None])
-        params = tmap(lambda p, d: p - step_size * d, self.params, direction)
-
-        with torch.no_grad():
-            stats = {
-                "sharpness/1": curvature,
-                "oscillation/1": variance.sqrt(),
-                "eig_percentage/1": curvature / dot(H_eigvec, H_eigvec).sqrt(),
-            }
-        return replace(self, params=params, eigvecs=stack([normalized(H_eigvec)]), sigma={"sigma": sigma}, stats=stats)
-
-    def precond(self, t: int) -> Mapping[str, Tensor | float]:
-        return {k: self.lr(t) / self.SUBSTEPS for k in self.params}
-
-    @property
-    def stability_threshold(self) -> float:
-        return 2 / self.SUBSTEPS
-
-
-@dataclass(kw_only=True)
-class MixedFlowState(PointsState):
-    """Central flow on N_EIGS tracked eigenvectors without higher derivatives: H u_i and d(u_i^T H u_j)/d(params) by finite
-    differences (`1 + 2k + k(k-1)/2` gradients), the full SDCP, then one power iteration (Gram-Schmidt of the H u_i)"""
-
-    N_EIGS: ClassVar[int] = 3
-    SUBSTEPS: ClassVar[int] = 2
-    EPS: ClassVar[float] = 1e-2  # finite-difference offset along each eigvec
-
-    eigvecs: dict[str, Tensor] = group(random_basis)  # {name: [k, *shape]} orthonormal
-
-    def _pairs(self, t: int) -> list[tuple[int, int]]:
-        """The pairs i < j probed at step `t`"""
-        return list(itertools.combinations(range(self.N_EIGS), 2))
-
-    def _probes(self) -> dict[str, Tensor]:
-        """Unit directions of the finite differences {name: [k, *shape]}"""
-        return self.eigvecs
-
-    def _points(self, t: int) -> list[dict[str, Tensor]]:
-        """`p`, then `p +- EPS u_i` for each probe, then `p + EPS (u_i + u_j)` for each pair of the step"""
-        probes = self._probes()
-        offsets = [tmap(lambda u: self.EPS * u[i], probes) for i in range(len(next(iter(probes.values()))))]
-        axis_points = [tmap(lambda p, o: p + sign * o, self.params, offset) for offset in offsets for sign in (1, -1)]
-        pair_points = [tmap(lambda p, o_i, o_j: p + o_i + o_j, self.params, offsets[i], offsets[j]) for i, j in self._pairs(t)]
-        return [self.params, *axis_points, *pair_points]
-
-    def step(self, t: int, forward_fn: Forward, weights: Tensor | None = None, create_graph: bool = False) -> tuple[Self, *StepOutput]:
-        """The outputs are those at `p`"""
-        outputs = list(self._point_outputs(t, forward_fn, weights, create_graph))
-        return self._stepped(t, [grads for grads, _, _ in outputs]), *outputs[0]
-
-    def _points_update(self, t: int, point_grads: Sequence[dict[str, Tensor]]) -> Self:
-        k = self.N_EIGS
-        grads, plus_grads, minus_grads, pair_grads = (
-            point_grads[0], point_grads[1 : 2 * k : 2], point_grads[2 : 2 * k + 1 : 2], point_grads[2 * k + 1 :]
-        )
-        H_eigvecs = [tmap(lambda gp, gm: (gp - gm) / (2 * self.EPS), plus, minus) for plus, minus in zip(plus_grads, minus_grads)]
-        # d(u_i^T H u_j) / d(params): central second differences along u_i (O(EPS^2)), forward mixed differences off the diagonal (O(EPS))
-        rows = [[None] * k for _ in range(k)]
-        for i, (plus, minus) in enumerate(zip(plus_grads, minus_grads)):
-            rows[i][i] = tmap(lambda gp, gm, g: (gp + gm - 2 * g) / self.EPS**2, plus, minus, grads)
-        for (i, j), both in zip(self._pairs(t), pair_grads):
-            rows[i][j] = rows[j][i] = tmap(
-                lambda g_both, g_i, g_j, g: (g_both - g_i - g_j + g) / self.EPS**2, both, plus_grads[i], plus_grads[j], grads
-            )
-        return self._curvature_update(t, grads, H_eigvecs, rows)
-
-    def _curvature_update(
-        self, t: int, grads: dict[str, Tensor], H_eigvecs: Sequence[dict[str, Tensor]], rows: Sequence[Sequence[dict[str, Tensor]]]
-    ) -> Self:
-        """The state after step `t` with the gradients, the H u_i and `rows[i][j]` = d(u_i^T H u_j)/d(params)"""
-        lr, step_size, k = self.lr(t), self.lr(t) / self.SUBSTEPS, self.N_EIGS
-        eigvecs = [{name: u[i] for name, u in self.eigvecs.items()} for i in range(k)]
-        curvatures = torch.stack([torch.stack([dot(u, H_u) for H_u in H_eigvecs]) for u in eigvecs])  # [k, k] u_i^T H u_j
-        curvatures = (curvatures + curvatures.T) / 2
-        curvature_grads = stack([stack(row) for row in rows])  # {name: [k, k, *shape]}
-        reg_grads = tmap(lambda p, g: g + self.wd * p, self.params, grads)
-
-        flat_grads = {name: C_grad.flatten(2) for name, C_grad in curvature_grads.items()}  # [k, k, #params]
-        drift = sum(C_grad @ reg_grads[name].flatten() for name, C_grad in flat_grads.items())  # [k, k]
-        gram = sum(torch.einsum("ijp,klp->ijkl", C_grad, C_grad) for C_grad in flat_grads.values())  # [k, k, k, k]
-        edge = torch.eye(k).to(curvatures) * (2 / lr - self.wd)
-        covariance = sdcp(edge - (curvatures - step_size * drift), step_size / 2 * gram)  # of the oscillation on the eigvecs
-        update = tmap(lambda g, C_grad: step_size * (g + torch.tensordot(covariance, C_grad, 2) / 2), reg_grads, curvature_grads)
-        params = tmap(lambda p, d: p - d, self.params, update)
-
-        with torch.no_grad():
-            H_norms = torch.stack([dot(H_u, H_u).sqrt() for H_u in H_eigvecs])
-            per_eig = {
-                "sharpness": curvatures.diagonal(),
-                "oscillation": torch.linalg.eigvalsh(covariance).flip(0).clamp_min(0).sqrt(),  # std along each oscillation direction
-                "eig_percentage": curvatures.diagonal() / H_norms,
-                "eig_update": torch.stack([dot(u, params) - dot(u, self.params) for u in eigvecs]),  # the step along each eigvec
-            }
-            stats = {f"{name}/{i + 1}": value for name, values in per_eig.items() for i, value in enumerate(values.unbind())}
-        return replace(self, params=params, eigvecs=stack(gram_schmidt(H_eigvecs)), stats=stats)
-
-    def precond(self, t: int) -> Mapping[str, Tensor | float]:
-        return {k: self.lr(t) / self.SUBSTEPS for k in self.params}
-
-    @property
-    def stability_threshold(self) -> float:
-        return 2 / self.SUBSTEPS
-
-
-@dataclass(kw_only=True)
-class FastFlowState(MixedFlowState):
-    """`MixedFlowState` probed along the oscillation: the covariance is `factor factor^T` on the eigvecs, the probes are the
-    factor's unit columns and the SDCP is solved on them, so its diagonal is fresh; the pairs are `PAIRS` per step, the rest stored"""
-
-    VMAPPED: ClassVar[bool] = True
-
-    N_EIGS: ClassVar[int] = 3
-    SUBSTEPS: ClassVar[int] = 2
-    PAIRS: ClassVar[str] = "one"  # pairs probed per step: "one", "half" (N_EIGS // 2) or "all"
-    MIN_VARIANCE: ClassVar[float] = 1e-6  # added to the covariance the next probes are placed with
-    EXACT_STEP: ClassVar[bool] = True  # on the eigvecs, the gradient flow's step, not Euler's
-
-    factor: dict[str, Tensor] = group(lambda state: {"factor": state.MIN_VARIANCE**0.5 * torch.eye(state.N_EIGS).to(next(iter(state.params.values())))})
-    pair_grads: dict[str, Tensor] = group(  # d(q_i^T H q_j)/d(params) of the probes q, i < j: {name: [k (k - 1) / 2, *shape]}
-        lambda state: {name: p.new_zeros(state.N_EIGS * (state.N_EIGS - 1) // 2, *p.shape) for name, p in state.params.items()}
-    )
-
-    def _pairs(self, t: int) -> list[tuple[int, int]]:
-        pairs = list(itertools.combinations(range(self.N_EIGS), 2))
-        per_step = {"one": 1, "half": self.N_EIGS // 2, "all": len(pairs)}[self.PAIRS]
-        return [pairs[(t * per_step + i) % len(pairs)] for i in range(min(per_step, len(pairs)))]
-
-    def _frame(self) -> Tensor:
-        """The probes on the eigvecs [k, k], unit columns"""
-        factor = self.factor["factor"]
-        return factor / factor.norm(dim=0)
-
-    def _probes(self) -> dict[str, Tensor]:
-        frame = self._frame()
-        return tmap(lambda u: torch.tensordot(frame.T, u, 1), self.eigvecs)
-
-    def _curvature_update(
-        self, t: int, grads: dict[str, Tensor], H_probes: Sequence[dict[str, Tensor]], rows: Sequence[Sequence[dict[str, Tensor] | None]]
-    ) -> Self:
-        """`MixedFlowState._curvature_update` on the probes; the missing `rows[i][j]` are the stored ones"""
-        lr, step_size, k = self.lr(t), self.lr(t) / self.SUBSTEPS, self.N_EIGS
-        eigvecs = [{name: u[i] for name, u in self.eigvecs.items()} for i in range(k)]
-        frame = self._frame()
-        frame_inverse = torch.linalg.inv(frame)
-        rows = [list(row) for row in rows]
-        for index, (i, j) in enumerate(itertools.combinations(range(k), 2)):
-            if rows[i][j] is None:
-                rows[i][j] = rows[j][i] = {name: stored[index] for name, stored in self.pair_grads.items()}
-        curvature_grads = stack([stack(row) for row in rows])  # {name: [k, k, *shape]} d(q_i^T H q_j)/d(params)
-        reg_grads = tmap(lambda p, g: g + self.wd * p, self.params, grads)
-
-        curvatures = frame.T @ torch.stack([torch.stack([dot(u, H_q) for H_q in H_probes]) for u in eigvecs])  # [k, k] q_i^T H q_j
-        curvatures = (curvatures + curvatures.T) / 2
-        flat_grads = {name: C_grad.flatten(2) for name, C_grad in curvature_grads.items()}  # [k, k, #params]
-        drift = sum(C_grad @ reg_grads[name].flatten() for name, C_grad in flat_grads.items())  # [k, k]
-        gram = sum(torch.einsum("ijp,klp->ijkl", C_grad, C_grad) for C_grad in flat_grads.values())  # [k, k, k, k]
-        edge = frame.T @ frame * (2 / lr - self.wd)
-        probe_covariance = sdcp(edge - (curvatures - step_size * drift), step_size / 2 * gram)  # of the oscillation on the probes
-        direction = tmap(lambda g, C_grad: g + torch.tensordot(probe_covariance, C_grad, 2) / 2, reg_grads, curvature_grads)
-        eig_curvatures = frame_inverse.T @ curvatures @ frame_inverse  # u_i^T H u_j
-        if self.EXACT_STEP:
-            direction = exact_along(direction, eigvecs, step_size * (eig_curvatures + self.wd * torch.eye(k).to(eig_curvatures)))
-        params = tmap(lambda p, d: p - step_size * d, self.params, direction)
-
-        # one power iteration, then the covariance and the pairs on the next eigvecs and probes
-        H_eigvecs = tmap(lambda H_q: torch.tensordot(frame_inverse.T, H_q, 1), stack(H_probes))
-        H_eigvecs = [{name: H_u[i] for name, H_u in H_eigvecs.items()} for i in range(k)]
-        next_eigvecs = gram_schmidt(H_eigvecs)
-        overlaps = torch.stack([torch.stack([dot(u, next_u) for next_u in next_eigvecs]) for u in eigvecs])  # [k, k]
-        covariance = frame @ probe_covariance @ frame.T
-        next_covariance = overlaps.T @ covariance @ overlaps + self.MIN_VARIANCE * torch.eye(k).to(covariance)
-        factor = torch.linalg.cholesky(next_covariance)
-        next_on_probes = frame_inverse @ overlaps @ (factor / factor.norm(dim=0))  # [k, k] the next probes on these ones
-        firsts, seconds = torch.triu_indices(k, k, 1).to(next_on_probes.device)
-        pair_grads = tmap(
-            lambda C_grad: torch.einsum("ip,jp,ij...->p...", next_on_probes[:, firsts], next_on_probes[:, seconds], C_grad), curvature_grads
-        )
-
-        with torch.no_grad():
-            H_norms = torch.stack([dot(H_u, H_u).sqrt() for H_u in H_eigvecs])
-            per_eig = {
-                "sharpness": torch.linalg.eigvalsh(eig_curvatures).flip(0),
-                "oscillation": torch.linalg.eigvalsh(covariance).flip(0).clamp_min(0).sqrt(),  # std along each oscillation direction
-                "eig_percentage": eig_curvatures.diagonal() / H_norms,
-            }
-            stats = {f"{name}/{i + 1}": value for name, values in per_eig.items() for i, value in enumerate(values.unbind())}
-        return replace(self, params=params, eigvecs=stack(next_eigvecs), factor={"factor": factor}, pair_grads=pair_grads, stats=stats)
-
-
-@dataclass(kw_only=True)
-class StaggeredFlowState(MixedFlowState):
-    """`MixedFlowState` without the pairs (`2k + 1` gradients) on distinct caps: the first eigenvalue is capped at `2 / lr` and each
-    one after it GAP lower, so the oscillation covariance is diagonal on the eigvecs (`diagonal_sdcp`). Starts with one eigvec and tracks one more (up to
-    MAX_EIGS) once the last one oscillates"""
-
-    VMAPPED: ClassVar[bool] = True
-    EPS: ClassVar[float] = 1e-2  # 3e-3 minimizes error
-
-    MAX_EIGS: ClassVar[int] = 12  # (`diagonal_sdcp` enumerates 2^k supports)
-    SUBSTEPS: ClassVar[int] = 1
-    GAP: ClassVar[float] = 0.05  # between eigs
-    EMA: ClassVar[float] = 0.9  # of grad_curvatures
-
-    eigvecs: dict[str, Tensor] = group(lambda state: stack([normalized(random_like_params(state))]))  # {name: [k, *shape]} orthonormal, k = 1 at the start
-    sigma: dict[str, Tensor] = group(lambda state: {"sigma": next(iter(state.params.values())).new_zeros(1)})  # [k] oscillation std along each eigvec
-
-    curvature_ema: dict[str, Tensor] = group(  # {name: [k, *shape]} weighted sums of the d(u_i^T H u_i)/d(params); empty without EMA
-        lambda state: {name: p.new_zeros(0, *p.shape) for name, p in state.params.items()} if state.EMA else {}
-    )
-    ema_weight: dict[str, Tensor] = aux(  # {"weight": [k]} total weight of each sum
-        lambda state: {"weight": next(iter(state.params.values())).new_zeros(0)} if state.EMA else {}
-    )
-
-    def _pairs(self, t: int) -> list[tuple[int, int]]:
-        return []
-
     def _averaged(self, curvature_grads: Sequence[dict[str, Tensor]]) -> tuple[list[dict[str, Tensor]], dict[str, Tensor], dict[str, Tensor]]:
         """(the average of each curvature gradient with this step's, the next `curvature_ema`, the next `ema_weight`)"""
         k = len(curvature_grads)
@@ -657,8 +379,8 @@ class StaggeredFlowState(MixedFlowState):
 
     def _offsets(self) -> Tensor:
         """The finite-difference offset along each eigvec [k]"""
-        sigmas = self.sigma["sigma"]
-        return sigmas.new_full((len(next(iter(self.eigvecs.values()))),), self.EPS)
+        eigvecs = next(iter(self.eigvecs.values()))
+        return eigvecs.new_full((len(eigvecs),), self.EPS)
 
     def _points(self, t: int) -> list[dict[str, Tensor]]:
         """`p`, then `p +- offset_i u_i` for each eigvec"""
@@ -685,11 +407,11 @@ class StaggeredFlowState(MixedFlowState):
         caps = 2 / lr * (1 - self.GAP * torch.arange(k).to(curvatures)) - self.wd
         variances = diagonal_sdcp(caps - (curvatures - step_size * drift), step_size / 2 * gram)  # along each eigvec
         direction = tmap(lambda g, *C_grads: g + sum(variance / 2 * C_grad for variance, C_grad in zip(variances, C_grads)), reg_grads, *curvature_grads)
-        direction = exact_along(direction, eigvecs, torch.diag(step_size * (curvatures + self.wd)))
+        direction = newton_along(direction, eigvecs, step_size * (curvatures + self.wd))
         params = tmap(lambda p, d: p - step_size * d, self.params, direction)
         sigmas = variances.clamp_min(1e-30).sqrt()  # (clamp: sqrt differentiable at 0)
 
-        if variances[-1] > 0 and k < self.MAX_EIGS:  # one more eigvec, from seeded noise
+        if variances[-1] > 0:  # one more eigvec, from seeded noise
             generator = torch.Generator().manual_seed(k)
             H_eigvecs = H_eigvecs + [{name: torch.randn(p.shape, generator=generator).to(p) for name, p in self.params.items()}]
             sigmas = torch.cat([sigmas, sigmas.new_zeros(1)])
@@ -701,3 +423,10 @@ class StaggeredFlowState(MixedFlowState):
             self, params=params, eigvecs=stack(gram_schmidt(H_eigvecs)), sigma={"sigma": sigmas},
             curvature_ema=curvature_ema, ema_weight=ema_weight, stats=stats,
         )
+
+    def precond(self, t: int) -> Mapping[str, Tensor | float]:
+        return {k: self.lr(t) / self.SUBSTEPS for k in self.params}
+
+    @property
+    def stability_threshold(self) -> float:
+        return 2 / self.SUBSTEPS

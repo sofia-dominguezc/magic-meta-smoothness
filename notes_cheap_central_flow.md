@@ -1,111 +1,101 @@
 # Central flow in O(k) gradients
 
-Notes as of 2026-12-14. Runs: `results/cifar4_3k/` (CNN width 12, 3000 examples, full batch, lr 0.1, edge = 20).
+Notes as of 2026-12-16. Runs: `results/cifar4_3k/` (CNN width 12, 3000 examples, full batch, lr 0.1, edge = 20).
 
-## Problem
+## Status
 
-Step: $w \leftarrow w - \rho\,(g + \tfrac12 \sum_{ij} X_{ij} \nabla C_{ij})$, with $C_{ij} = u_i^T H u_j$ on k tracked eigenvectors and $X$ from the SDCP.
+- **Staggered flow works in fp32**: 2k+1 gradients, 1 substep, no oscillations, and MAGIC through it matches retraining.
+- **TF32 is fine, bf16 is not.** The $1/\text{EPS}^2$ in $\nabla C_{ii}$ is what breaks.
+- **Open:** a solve without that division (feedback solve below, untested), and fewer gradients (k+1).
 
-- $g$, the $H u_i$, all of $C$ and the diagonal $\nabla C_{ii}$: 2k+1 gradients (central differences along each $u_i$).
-- The off-diagonal $\nabla C_{ij}$: k(k-1)/2 more. They are only needed to find $X$.
-- Once $X$ is known, the update direction needs only probes along the eigenvectors of $X$.
+## What is in the code (`StaggeredFlowState`)
 
-## What works
+Step: $w \leftarrow w - \rho\,(g + \tfrac12 \sum_i x_i \nabla C_{ii})$, $C_{ii} = u_i^T H u_i$, $x$ = oscillation variances.
 
-- **Finite differences + one power iteration + the full SDCP with pairs.** Matches the central flow (same loss, loss never rises, sharpness on the edge) at 2 substeps. Cost 1 + 2k + k(k-1)/2.
-- **Exact step along the tracked eigenvectors.** Scale the step's component along $u_i$ by $(1 - e^{-\rho\lambda_i}) / (\rho\lambda_i)$. With it, 1 substep is as clean as 2 (tested with one eigenvector: loss never rises, sharpness within 0.02 to 0.4 of the edge after onset). Halves the cost of anything that needed 2 substeps.
-- **One eigenvector with 3 gradients.** Probes at $w$ and $w \pm \sigma u$ with $\sigma$ the oscillation std (floored at 1e-2), exact scalar solve for the next variance.
-- **Stepping with the previous step's variance.** Costs about 10x in sharpness error (0.06 vs 0.005) but nothing oscillates. So the probes can be placed with last step's $X$.
-- **Staggered thresholds, k = 2.** Cap eigenvalue $i$ at $2(1 - 0.05\,i)/lr$. Eigenvalues are then distinct, $X$ is diagonal on the eigenvectors, and the SDCP is k scalar constraints from the diagonal $\nabla C_{ii}$ only (2k+1 gradients). Loss never rises, both sharpnesses sit on their caps, plain Gram-Schmidt keeps the eigenvectors. Price: a bias (loss 0.7519 vs 0.7497 at step 900).
+- **Probes** at $w$ and $w \pm \text{EPS}\,u_i$ (fixed EPS): $H u_i$ by first differences, $\nabla C_{ii} = (g^+ + g^- - 2g)/\text{EPS}^2$.
+- **Staggered caps** $2(1 - 0.05\,i)/lr$: distinct eigenvalues, so $X$ is diagonal and no pair gradients are needed. Price: a small bias (loss 0.7519 vs 0.7497 at step 900, k = 2).
+- **Newton step along $u_i$** (scale by $1/\max(\rho\lambda_i, 1)$): 1 substep. The Euler step hops across the valley every step. The runs below used the exact step, $(1 - e^{-\rho\lambda_i})/(\rho\lambda_i)$; switched to Newton on 2026-12-16, not rerun.
+- **EMA (0.9) of each $\nabla C_{ii}$**, used in both the solve and the step. This is what removed the last oscillations (table below).
+- **Adaptive k**: start with 1 eigenvector, add one (random, then Gram-Schmidt) once the last one oscillates.
+- **Eigenvectors**: one power iteration per step (Gram-Schmidt of the $H u_i$), no eigensolver.
+- **Solve**: diagonal SDCP, support by Murty's pivoting (was $2^k$ enumeration in the runs below).
 
-## What fails
+Tried and dropped:
 
-- **Euler step with 1 substep.** A displacement of the center along $u$ is multiplied by $1 - \rho\lambda$ per step: $-1$ at the edge with 1 substep, $0$ with 2. The params hop across the valley every step (period 2 in sharpness, sigma and gradient norm), whatever the solve. This contaminated every 1-substep run below.
-- **No solve, only a feedback rule on the oscillation vectors** ($v \leftarrow v + \rho\,(Hv - \tfrac{2}{lr} v)$). Orbits the edge instead of sitting on it: loss rises on 15–50% of steps, with diagonal, triangular or full covariance, 1 to 3 eigenvectors, up to 4 substeps.
-- **Exact solve for the variances, directions from that feedback rule, one shared threshold.** Loss rises on 24–31% of steps. Only run at 1 substep with the Euler step, so not a clean verdict on the diagonal solve itself.
+- Probes at $\pm\sigma_i u_i$ instead of fixed EPS (`staggered_flow_sub1_sigma`): loss rises on 24% of steps. Relevant to the feedback solve, which needs these probes.
+- Feedback rule on the oscillation vectors with no solve: orbits the edge (loss rises on 15–50% of steps).
+- Stored pairs with one shared threshold (`FastFlowState`, removed): not clean at 3 eigenvectors (`fast_flow/3_eigs`, loss rises on 25% of steps).
 
-## Why one shared threshold is hard
+## Results
 
-- Distinct eigenvalues: an off-diagonal change $d$ in $C$ moves them by $d^2/\text{gap}$. Only the k diagonals matter.
-- r equal eigenvalues: the same $d$ splits them by $\pm d$. The whole block must stay at $(2/lr) I$: r(r+1)/2 conditions, each with its own gradient.
-- In the eigenbasis $q_m$ of $X$ (variances $x_m$) the conditions split:
-  - diagonal: the scalar solve above, sets the $x_m$;
-  - off-diagonal: $\langle \nabla C_{ij}, v \rangle = 0$ with $v = g + \tfrac12 \sum_m x_m \nabla C_{mm}$, sets the basis.
-- So the eigenbasis of $X$ is the one in which moving along the flow creates no off-diagonal curvature. Reading it off the measured $C$ does not work: the block is $(2/lr) I$ plus a small residual, and its eigenvectors are those of the residual alone.
+`staggered_flow_ema/model_*`, 1500 steps, 3–4 eigenvectors on their caps by the end. Cap error = mean |sharpness − cap| while oscillating; jitter = mean step-to-step change of the sharpness.
 
-## Ideas
+| run | EPS | loss rises (% of steps) | cap error | jitter | final loss |
+|---|---|---|---|---|---|
+| fp32, no EMA (`staggered_flow_sub1`) | 1e-2 or 3e-3 | 11 | 0.05–0.23 | 0.07–0.46 | (1200 steps) |
+| fp32 | 1e-2 | 0.1 | 0.006–0.014 | 0.002–0.004 | 0.6688 |
+| tf32 | 1e-2 | 0.9 | 0.02–0.03 | 0.03 | 0.6688 |
+| tf32 | 3e-2 | 0.1 | 0.005–0.017 | 0.01 | 0.6689 |
+| bf16 | 3e-2 | 18 | 0.07–0.21 | 0.10–0.23 | 0.6691 |
+| GD (`gd_vs_staggered/lr0.1`) | – | 47 | – | – | 0.7373 |
 
-### 1. Staggered thresholds, further
+- **Meta-smooth (fp32):** MAGIC vs 10 retrainings with 1% of the examples dropped, one test example: CCC 0.97, Spearman 1.0, slope 0.92. The backward stays bounded (cotangent norm 2–30 over 1500 steps); through GD at the same lr it goes to NaN. TF32 and bf16 not evaluated with MAGIC yet.
+- **TF32:** 10x the fp32 jitter at EPS 1e-2, 3x at 3e-2. Same loss either way.
+- **bf16:** the loss still lands in the same place, but the trajectory is as rough as without the EMA.
+- **Not understood:** single-step error of the update vs autodiff (`staggered_flow/fd_error`, fp32, step 900) is 2% at EPS 3e-3, 19% at 1e-2 and over 100% at 3e-2, yet 3e-2 trains cleanly. The large-EPS error is a smooth bias and the solve is self-consistent with it, which may be why.
+- **The $\nabla C_{ii}$ are not near-orthogonal** (`staggered_flow_sub1/lag`): |cosine| about 0.3 between 1 and 2, 0.5–0.8 between 2 and 3.
 
-- k = 3; a smaller gap (less bias).
-- 1 substep with the exact step.
-- Stiffness: eigenvalue error per step $\sim (\Delta C_{ij})^2 / \text{gap}$, so a smaller gap may need a rotation of the basis to diagonalise the measured $C$ each step (free, k×k).
-- Crossings: an uncapped eigenvalue passing a lower cap is briefly degenerate.
+## The diagonal problem
 
-### 2. Rotate $X$ from the measured change of $C$, not from $\nabla C_{ij}$
+$x \ge 0$, $s = a + Bx \ge 0$, $x_i s_i = 0$, with $a_i = \text{cap}_i - C_i + \rho\langle\nabla C_{ii}, g\rangle$ and $B_{ij} = \tfrac{\rho}{2}\langle\nabla C_{ii}, \nabla C_{jj}\rangle$.
 
-One shared threshold, no bias. Keep a full $X$, probe along its eigenvectors, solve the diagonal exactly, and correct each off-diagonal entry of $X$ by a small first-order update. Then `eigh` the k×k $X$ for the next step's probes.
+- $s$ = cap minus the predicted next curvature. Non-negative least squares on $|g + \tfrac12\sum_i x_i \nabla C_{ii}|^2$; a QP, not an LP.
+- On the active set S: $B_{SS}\,x_S = -a_S$.
+- $x_i > 0 \Rightarrow$ next curvature = cap; $x_i = 0 \Rightarrow$ next curvature ≤ cap. Not the same as "$x_i = 0$ iff $C_i$ is below its cap" (differs for about a step around a crossing).
+- **Solver:** clamping the negatives of the full solve is wrong (they act on the others through $B_{ij}$). Murty's pivoting: flip the lowest index with $x_i < 0$ (in S) or $s_i < 0$ (outside), re-solve. Exact, ≤ 15 solves at k = 8 on random problems. Now in `diagonal_sdcp`. Does not help precision.
 
-**The update.** $M_{ij}$ = rate at which $C_{ij}$ drifts under the current $X$ (measured: its change over the last step). Adding $X_{ij}$ changes that rate by $-\rho\,|\nabla C_{ij}|^2 X_{ij}$, so
+## Fixing precision: solve by feedback (untested)
 
-$X_{ij} \leftarrow X_{ij} + M_{ij} / (\rho\,|\nabla C_{ij}|^2)$
+$\epsilon_t = C_t - \text{cap}$, measured from first differences. Its change over a step is minus the gradient of the objective at the $x$ used:
 
-(A small rotation $\theta$ of the eigenbasis in the plane (i, j) is $X_{ij} = \theta\,(x_j - x_i)$.)
+$\epsilon_{t+1} - \epsilon_t = -(\rho\langle\nabla C, g\rangle + B x_t)$
 
-**What the full SDCP needs, and where it comes from here.**
+Asking for $\epsilon_{t+1} = 0$:
 
-- $\langle \nabla C_{ii}, \nabla C_{jj} \rangle$, $\langle \nabla C_{ii}, g \rangle$: exact, from the probes.
-- $\langle \nabla C_{ij}, g \rangle$, $\langle \nabla C_{ij}, \nabla C_{mm} \rangle$: never computed; together they are the measured drift $M_{ij}$.
-- $\langle \nabla C_{mm}, \nabla C_{ij} \rangle$ (an off-diagonal of $X$ acting on the diagonals): not needed, the next step probes in the rotated basis where $X$ is diagonal again.
-- $|\nabla C_{ij}|^2$: the gain. The one quantity not measured.
-- $\langle \nabla C_{ij}, \nabla C_{kl} \rangle$ for two different pairs: ignored (only for k ≥ 3; stability then is a matrix condition, not worked out).
+$x_{t+1} = x_t + \hat B^{-1}(2\epsilon_t - \epsilon_{t-1})$, then $x \ge 0$ by pivoting
 
-**Why the gain cannot be avoided.** At the solution $M = 0$, so every term built from $M$ and the rotation alone is second order. What is left at first order is the response of $C_{ij}$ to $X_{ij}$. The measurement gives the direction of the rotation, the gain gives how far.
+- Position + rate. Position alone orbits the edge (the feedback rule that failed); rate alone leaves an offset.
+- $\hat B$ is only a step size: fixed point $\epsilon = 0$ for any $\hat B$, stable if the eigenvalues of $\hat B^{-1}B$ are in $(0, 4/3)$. Overestimate it.
+- The step: probes at $\pm\sigma_i u_i$ with $\sigma_i^2 = x_i$, so $(g^+ + g^-)/2 - g = \tfrac12 x_i \nabla C_{ii}$ with no division. Forces a one-step lag. Caveat: these probes with the exact solve were the 24% run above (no EMA at the time).
 
-**Why a rough gain is enough.** $M$ is re-measured exactly every step, so a wrong gain changes the speed of convergence, not the fixed point. As a recursion on the error $\epsilon_t$ of $C_{ij}$, with $\gamma$ = true gain / guess:
+**Choices for $\hat B$:**
 
-$\epsilon_{t+1} = 2(1-\gamma)\epsilon_t - (1-\gamma)\epsilon_{t-1} + (\text{change of the drift in one step})$
+1. Diagonal: $\tfrac{\rho}{2}|\nabla C_{ii}|^2$ from the probe norms (noise inflates a norm: safe), × 1.5–2. With the cosines measured above (up to 0.8) the factor has to be near 2, or the diagonal is not enough.
+2. Scalar along $x$: $\langle g, \Delta w\rangle$ and $x\cdot\Delta C$ together give $x^T B x$ exactly. Needs the centre gradient.
+3. Full matrix: secant pairs (change of $x$, change of drift rate), BFGS. Skip when $x$ barely moved.
 
-Stable for $0 < \gamma < 4/3$, decay $\sqrt{1-\gamma}$: overestimate the gain.
+**One eigenvector** ($d = \langle\nabla C, g\rangle$, $b = \tfrac{\rho}{2}|\nabla C|^2$): from the last step, $d = -2(\langle g, \Delta w\rangle + \rho|g|^2)/(\rho x)$, $b = -(\Delta C + \rho d)/x$; then $x = \max(0, (\epsilon - \rho d)/b)$. 3 gradients, as the removed `EdgeFlowState` (in git history); the gain is precision only.
 
-**Where to get the gain**, in the order to try:
+**Other levers:**
 
-1. One extra gradient per step, cycling through the pairs: $|\nabla C_{ij}|^2$ exactly, a few steps stale (harmless for a gain). 2k+2 gradients.
-2. An overestimate from the diagonal probes (safety factor × largest $|\nabla C_{mm}|^2$). No extra gradients.
-3. From how $C_{ij}$ responded to the last correction. Free, noisy when the correction is small.
+- Dot products with a noisy $\nabla C$ are far cleaner than the vector (noise averages over the params), except where the same noise meets itself (Gram diagonal, shared centre gradient). Check at bf16.
+- k+1 probes on a simplex (zero mean, covariance $x$): the mean gradient is the step direction, the differences give the $H u_i$. k+1 is the minimum (one direction + k products $H u_i$). Loses $g$ and the separate $\nabla C_{ii}$, so $\hat B$ only from secants (or k+2 with the centre).
+  - Curvatures biased by $O(\sigma)$ × third derivatives: each settles slightly off its cap. Keep the orientation fixed; alternating the sign makes a period-2 error that $2\epsilon_t - \epsilon_{t-1}$ triples.
+  - No per-direction rescaling: a floored offset on a not-yet-oscillating eigenvector leaks $\tfrac12\sigma_{floor}^2\nabla C_{ii}$ into the step. Fix: simplex on the eigenvectors at their caps, a ± pair on the newest one (k+2).
 
-**Assumptions.** First order in the step; the drift changes slowly between steps (fails when an eigenvalue first reaches the edge); a gain within the range above.
+## Parked: one shared threshold
 
-For one eigenvector the same recursion replaces the exact solve and saves the center gradient (2 gradients instead of 3). The no-solve feedback rule in "What fails" is this recursion without the $\epsilon_t - \epsilon_{t-1}$ term and with the wrong gain.
+Hard because r equal eigenvalues need the whole block at $(2/lr) I$: r(r+1)/2 conditions, and the eigenbasis of $X$ cannot be read off the measured $C$ (the block is $(2/lr) I$ plus a small residual). Untested ideas:
 
-### 2b. Rotate the probe basis between steps (exact solve, stale vectors)
-
-- Within one step there is no formula for the missing $\nabla C_{ij}$: k probes return k parameter-sized vectors, and there are k(k+1)/2.
-- Across steps there is: the curvature gradient along a rotated direction is a known mix of them. For two eigenvectors, probes along $(u_1 \pm u_2)/\sqrt2$ give $\nabla C_{11} + \nabla C_{22}$ (sum) and $\nabla C_{12}$ (half the difference).
-- Alternate the probe sets, keep the vectors not refreshed this step, and run the full `sdcp` on their Gram matrix. No gain, no recursion. 2k+1 gradients, k(k+1)/2 stored vectors.
-- Staleness: about k/2 steps (1 step for k = 2 or 3 with non-orthogonal probe sets). Fine for small k (a 1-step lag was harmless), worse as k grows; needs the tracked basis not to rotate inside the critical block between steps.
-
-### 3. Left over from the controller proposal (another AI, toy model only)
-
-Not yet discussed or tested; each is separable.
-
-- **A gain without pair gradients.** One scalar for every entry, from the diagonal probes: $b = \tfrac{\rho}{2}\,|\sum_m x_m \nabla C_{mm}|^2 / |x|^2$, smoothed over steps. A candidate $\tilde b$ for idea 2.
-- **PI instead of deadbeat.** Separate proportional and integral gains (0.25 and 0.015 in units of $1/b$) instead of the recursion above. Slower, but tolerates a much worse gain.
-- **No SDCP at all.** $X$ = PSD projection of (integrator + gain × ($C$ − edge)). Replaces the exact diagonal solve too; everything here suggests keeping the exact solve where it is available.
-- **Spare directions.** Track 1–2 more vectors than are critical, so the Ritz values of a near-degenerate pair are not underestimated.
-
-Already adopted from it: the exact step.
-
-### 4. Cutting planes
-
-Same threshold; add the top eigenvector of the predicted block as a new direction until feasible. ~k+2 gradients per round. Still guesses the directions; only pays from k ≈ 6.
-
-### Not useful
-
-Pairs only among critical eigenvectors: all tracked ones are critical here.
+- **Rotate $X$ from measured drift:** $X_{ij} \leftarrow X_{ij} + M_{ij}/(\rho|\nabla C_{ij}|^2)$, $M_{ij}$ = measured drift of $C_{ij}$. Same recursion and stability range as the feedback solve; the gain $|\nabla C_{ij}|^2$ from one extra gradient per step, or an overestimate.
+- **Alternate probe bases:** probes along $(u_1 \pm u_2)/\sqrt2$ give $\nabla C_{12}$; keep stale vectors, run the full `sdcp`. 2k+1 gradients.
+- **Controller variants:** PI gains instead of deadbeat (tolerates a worse gain); spare tracked directions.
+- **Cutting planes:** only pays from k ≈ 6.
+- **Smaller gap** between the staggered caps (less bias); may need a k×k rotation to diagonalise the measured $C$ each step.
 
 ## Next
 
-1. Staggered thresholds at 1 substep with the exact step, then k = 3 and a smaller gap.
-2. Idea 2 for two eigenvalues: one scalar update on $X_{12}$, gain from one pair gradient every step first (tests the update alone), then the cheaper gains.
-3. Idea 2b for two eigenvalues as the comparison: alternate the two probe sets, full `sdcp`.
+1. MAGIC vs retraining on the TF32 run (is it still meta-smooth?).
+2. `gram` / `drift` at bf16 vs float64: is the noise in the dot products or only in the vectors?
+3. Feedback solve on one eigenvector (k = 1 staggered flow as the baseline), fp32 then bf16.
+4. Feedback solve in the staggered flow with a diagonal $\hat B$ (and the EMA); then simplex probes.

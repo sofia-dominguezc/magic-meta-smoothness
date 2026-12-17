@@ -5,7 +5,6 @@ https://github.com/centralflows/centralflows/blob/main/src/sdcp.py). Here by New
 Also MINRES (`minres`), translated from GPyTorch's linear_operator (MIT):
 https://github.com/cornellius-gp/linear_operator/blob/main/linear_operator/utils/minres.py"""
 
-import itertools
 import math
 from typing import Callable, Iterator
 
@@ -182,15 +181,18 @@ def minres(
 
 def diagonal_sdcp(a: Tensor, B: Tensor) -> Tensor:
     """The SDCP on diagonal matrices: x [k] >= 0 with a + B x >= 0 and <x, a + B x> = 0 (B [k, k] positive definite).
-    The support of x is found by enumeration (detached, float64), then x is the differentiable solve on it."""
-    k = len(a)
-    supports = torch.tensor(list(itertools.product([False, True], repeat=k)), device=a.device).reshape(-1, k)  # [2^k, k]
+    The support of x is found by Murty's pivoting (detached, float64), then x is the differentiable solve on it."""
+    on_support = lambda vector, matrix, support: torch.zeros_like(vector).index_add(
+        0, support, torch.linalg.solve(matrix[support][:, support], -vector[support])
+    )
     with torch.no_grad():
         a64, B64 = a.double(), B.double()
-        on_support = supports[:, :, None] & supports[:, None, :]
-        restricted = torch.where(on_support, B64, torch.eye(k).to(B64))  # identity off the support: x = 0 there
-        candidates = torch.linalg.solve_ex(restricted, torch.where(supports, -a64, 0.0)).result  # [2^k, k]
-        violations = torch.maximum(-candidates, -(a64 + candidates @ B64.T)).amax(1)
-        support = supports[violations.nan_to_num(math.inf).argmin()].nonzero()[:, 0]
-    solution = torch.linalg.solve(B[support][:, support], -a[support])
-    return torch.zeros_like(a).index_add(0, support, solution)
+        in_support = torch.zeros(len(a), dtype=torch.bool, device=a.device)
+        while True:
+            x = on_support(a64, B64, in_support.nonzero()[:, 0])
+            violated = torch.where(in_support, x, a64 + B64 @ x) < 0  # negative x_i on the support, negative slack off it
+            if not violated.any():
+                break
+            lowest = violated.nonzero()[0, 0]
+            in_support[lowest] = ~in_support[lowest]
+    return on_support(a, B, in_support.nonzero()[:, 0])

@@ -1,17 +1,17 @@
 """
-Do the central flow and Edge Flow track the gradient descent they model? Train GD (SGD with the config's
+Do the central flow and the Staggered Flow track the gradient descent they model? Train GD (SGD with the config's
 lr) and the flows side by side from DIR's start state on the same batches (the config's optimizer is ignored), and compare
 them at every GD step (running statistics from `Magic.train.trace`, no models stored):
-  python -m experiments.flows_vs_gd DIR [--no-cf] [--no-ef] [--eig-every 10] [--eval-every 50] [--n-test 1000] [--window 20] [--device cpu] [--no-show]
+  python -m experiments.flows_vs_gd DIR [--no-cf] [--no-sf] [--eig-every 10] [--eval-every 50] [--n-test 1000] [--window 20] [--device cpu] [--no-show]
 
-Outputs in DIR/vs_gd/ (metrics.pt and metrics.png), one line per model (gd, cf, ef), w = GD's params, c = a flow's:
+Outputs in DIR/vs_gd/ (metrics.pt and metrics.png), one line per model (gd, cf, sf), w = GD's params, c = a flow's:
 - loss: the batch loss; gd_avg: GD's moving average over --window steps; cf+osc: the central flow's prediction of it,
   loss(c) + oscillation^2 / lr
 - test_loss, test_acc: on --n-test test examples every --eval-every steps
 - distance: |w - c|; travel: |w - w_0|, |c - w_0| (how far the models move at all)
 - eig: the top Hessian eigenvalue of the batch loss at w (LOBPCG, every --eig-every steps), the ones the flows track, and 2 / lr
-- oscillation: the flow's predicted std sqrt(E|U^T (w - c)|^2) (cf: sqrt(tr Sigma); ef: |sigma|) and GD's sample of it
-  (gd-cf, gd-ef), U = the flow's oscillation directions; n_critical: the central flow's
+- oscillation: the flow's predicted std sqrt(E|U^T (w - c)|^2) (cf: sqrt(tr Sigma); sf: |sigma|) and GD's sample of it
+  (gd-cf, gd-sf), U = the flow's oscillation directions; n_critical: the central flow's
 
 """
 
@@ -28,10 +28,10 @@ from tqdm import tqdm
 from main import Experiment
 from src.lobpcg import hessian_eigs
 from src.logging import Logger
-from src.optimizers import EdgeFlowState, LRSchedule, SGDState
+from src.optimizers import LRSchedule, SGDState, StaggeredFlowState
 from src.second_order import CentralFlowState
 
-MODELS = {"gd": SGDState, "cf": CentralFlowState, "ef": EdgeFlowState}
+MODELS = {"gd": SGDState, "cf": CentralFlowState, "sf": StaggeredFlowState}
 
 
 def flat(tensors: dict[str, Tensor], batch_dims: int = 0) -> Tensor:
@@ -39,12 +39,12 @@ def flat(tensors: dict[str, Tensor], batch_dims: int = 0) -> Tensor:
     return torch.cat([t.detach().flatten(batch_dims) for t in tensors.values()], -1)
 
 
-def flows_vs_gd(exp_dir: Path, device: str = "cpu", compile: bool = False, cf: bool = True, ef: bool = True,
+def flows_vs_gd(exp_dir: Path, device: str = "cpu", compile: bool = False, cf: bool = True, sf: bool = True,
                 eig_every: int = 10, eval_every: int = 50, n_test: int = 1000, window: int = 20) -> dict:
     exp = Experiment(exp_dir, device, compile)
     cfg, objective = exp.cfg, exp.objective
     start, end = cfg.start, cfg.n_steps
-    names = ["gd"] + ["cf"] * cf + ["ef"] * ef
+    names = ["gd"] + ["cf"] * cf + ["sf"] * sf
     traces = {}  # model -> (optimizer steps per GD step, its training)
     for name in names:
         substeps = getattr(MODELS[name], "SUBSTEPS", 1)
@@ -84,7 +84,7 @@ def flows_vs_gd(exp_dir: Path, device: str = "cpu", compile: bool = False, cf: b
                     log(t, **{f"eig/{name}": state.stats["eig/1"], f"n_critical/{name}": state.stats["n_critical"], f"loss/{name}+osc": loss + oscillation**2 / lr})
                 else:
                     directions, oscillation = flat(state.eigvecs, 1), state.sigma["sigma"].norm()
-                    log(t, **{"eig/ef": state.stats["sharpness/1"]})
+                    log(t, **{"eig/sf": state.stats["sharpness/1"]})
                 log(t, **{f"oscillation/{name}": oscillation, f"oscillation/gd-{name}": (directions @ (gd_params - params)).norm()})
         if t < end and (t - start) % eig_every == 0:
             if gd_eigvec is None:
@@ -107,7 +107,7 @@ def flows_vs_gd(exp_dir: Path, device: str = "cpu", compile: bool = False, cf: b
 @click.command(help=__doc__)
 @click.argument("exp_dir", type=click.Path(path_type=Path, file_okay=False))
 @click.option("--cf/--no-cf", default=True, help="compare the central flow")
-@click.option("--ef/--no-ef", default=True, help="compare Edge Flow")
+@click.option("--sf/--no-sf", default=True, help="compare the Staggered Flow")
 @click.option("--eig-every", type=int, default=10, show_default=True, help="GD's top Hessian eigenvalue every this many steps")
 @click.option("--eval-every", type=int, default=50, show_default=True, help="test loss every this many steps (0: never)")
 @click.option("--n-test", type=int, default=1000, show_default=True, help="test examples (a fixed random subset)")
@@ -115,8 +115,8 @@ def flows_vs_gd(exp_dir: Path, device: str = "cpu", compile: bool = False, cf: b
 @click.option("--device", type=str, default="cpu", show_default=True)
 @click.option("--compile/--no-compile", default=False, help="torch.compile the training passes and the flows' derivatives")
 @click.option("--show/--no-show", default=True, help="show the plots")
-def main(exp_dir, cf, ef, eig_every, eval_every, n_test, window, device, compile, show):
-    flows_vs_gd(exp_dir, device, compile, cf, ef, eig_every, eval_every, n_test, window)
+def main(exp_dir, cf, sf, eig_every, eval_every, n_test, window, device, compile, show):
+    flows_vs_gd(exp_dir, device, compile, cf, sf, eig_every, eval_every, n_test, window)
     if show:
         plt.show()
     plt.close("all")

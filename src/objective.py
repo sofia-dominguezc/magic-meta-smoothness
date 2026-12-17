@@ -9,7 +9,13 @@ from torch import Tensor, nn
 import torch.nn.functional as F
 from torch.func import functional_call, grad, jvp, vmap
 
-torch.backends.cudnn.allow_tf32 = False  # (on by default: A100 / L4 convolutions at ~1e-3 precision, too noisy for the finite differences)
+
+def allow_tf32(enabled: bool):
+    """TF32 convolutions and matmuls on A100 / L4 (~1e-3 precision, too noisy for the finite differences), for the whole process"""
+    torch.backends.cudnn.allow_tf32 = torch.backends.cuda.matmul.allow_tf32 = enabled
+
+
+allow_tf32(False)  # (cuDNN's is on by default)
 
 
 class LossFn(Protocol):

@@ -308,7 +308,7 @@ class CentralFlowState(SecondOrderState):
         variances = torch.linalg.eigvalsh(X.detach()).flip(0).to(eigvals)  # along each oscillation direction, largest first
         stats = {f"eig/{i + 1}": eig for i, eig in enumerate(eigvals)} | {
             "eig_iters": eigvals.new_full((), eig_iters), "n_critical": eigvals.new_full((), n),
-            "oscillation": variances.sum().sqrt(),  # total std (like Edge Flow's sigma/i): GD's mean loss is ~ loss + oscillation^2 / lr
+            "oscillation": variances.sum().sqrt(),  # total std (like the Staggered Flow's sigma): GD's mean loss is ~ loss + oscillation^2 / lr
         } | {f"oscillation/{i + 1}": variance.clamp_min(0).sqrt() for i, variance in enumerate(variances)}
         new_state = replace(
             self, params=params, eigvecs=self._warm_start(eigvecs, n), stats=stats,

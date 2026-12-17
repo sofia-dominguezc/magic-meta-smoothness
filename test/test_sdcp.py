@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from src.sdcp import sdcp, symmetric_basis
+from src.sdcp import diagonal_sdcp, sdcp, symmetric_basis
 
 
 def problem(k: int, seed: int, shift: float = 0.0):
@@ -46,3 +46,18 @@ def test_sdcp_derivative_matches_finite_differences(k, seed, shift, float64):
     eps = 1e-6
     finite_diff = (C * (sdcp(A + eps * dA, B + eps * dB) - sdcp(A - eps * dA, B - eps * dB))).sum() / (2 * eps)
     torch.testing.assert_close((grad_A * dA).sum() + (grad_B * dB).sum(), finite_diff, rtol=1e-5, atol=0)
+
+
+@pytest.mark.parametrize("k", [1, 3, 8, 20])
+def test_diagonal_sdcp_is_complementary(k, float64):
+    """x and a + B x are non-negative and orthogonal, with supports of every size."""
+    sizes = set()
+    for seed in range(20):
+        g = torch.Generator().manual_seed(seed)
+        root = torch.randn(k, k + 2, generator=g)
+        a, B = torch.randn(k, generator=g) + [-2.0, 0.0, 2.0][seed % 3], root @ root.T
+        x = diagonal_sdcp(a, B)
+        slack = a + B @ x
+        assert x.min() >= 0 and slack.min() >= -1e-9 and (x * slack).abs().max() <= 1e-9
+        sizes.add(int((x > 0).sum()))
+    assert len(sizes) > 1 or k == 1

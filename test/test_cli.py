@@ -11,7 +11,7 @@ import torch
 from experiments.evaluate import evaluate
 from experiments.flows_vs_gd import flows_vs_gd
 from experiments.tune_lr import tune_lr
-from main import Experiment, main
+from main import Experiment, ExperimentConfig, main
 from src.second_order import CentralFlowState
 
 @pytest.fixture(autouse=True)
@@ -126,6 +126,13 @@ def test_sharpness(tmp_path, float64):
     assert full_metrics["eig/1"]["step"].tolist() == list(range(6)) and torch.isfinite(full_metrics["eig/1"]["value"]).all()
     magic_metrics = torch.load(tmp_path / "magic" / "metrics.pt", weights_only=True)
     assert set(magic_metrics) == {"f/0", "d_state/0", "d_weights/0"}
+
+
+def test_tf32(tmp_path):
+    """Only the tf32 dtype allows TF32 convolutions and matmuls."""
+    for dtype in ["tf32", "fp32"]:
+        Experiment(tmp_path, cfg=ExperimentConfig(dtype=dtype))
+        assert torch.backends.cudnn.allow_tf32 == torch.backends.cuda.matmul.allow_tf32 == (dtype == "tf32")
 
 
 def test_bf16(tmp_path):
@@ -286,13 +293,13 @@ def test_checkpoints_and_resume(tmp_path, monkeypatch, float64):
 
 
 def test_flows_vs_gd(tmp_path, float64):
-    """GD, the central flow and Edge Flow side by side; --no-cf / --no-ef drop a flow"""
+    """GD, the central flow and the Staggered Flow side by side; --no-cf / --no-sf drop a flow"""
     result = CliRunner().invoke(main, ["new", str(tmp_path), "--dataset", "majority", "--model", "mlp", "--width", "16", "--lr", "2", "--n-steps", "3"], catch_exceptions=False)
     assert result.exit_code == 0, result.output
     metrics = flows_vs_gd(tmp_path, eig_every=1, eval_every=2, n_test=20, window=2)
-    assert {"loss/gd", "loss/cf", "loss/ef", "loss/gd_avg", "loss/cf+osc", "test_acc/ef", "distance/gd-cf", "distance/gd-ef", "travel/gd",
-            "eig/gd", "eig/cf", "eig/ef", "eig/threshold", "oscillation/cf", "oscillation/gd-cf", "oscillation/ef", "oscillation/gd-ef", "n_critical/cf"} <= set(metrics)
+    assert {"loss/gd", "loss/cf", "loss/sf", "loss/gd_avg", "loss/cf+osc", "test_acc/sf", "distance/gd-cf", "distance/gd-sf", "travel/gd",
+            "eig/gd", "eig/cf", "eig/sf", "eig/threshold", "oscillation/cf", "oscillation/gd-cf", "oscillation/sf", "oscillation/gd-sf", "n_critical/cf"} <= set(metrics)
     assert all(torch.isfinite(m["value"]).all() for m in metrics.values()) and metrics["loss/cf"]["step"].tolist() == [0, 1, 2, 3]
     assert (tmp_path / "vs_gd" / "metrics.png").exists()
     assert not any("cf" in name for name in flows_vs_gd(tmp_path, cf=False, n_test=20))
-    assert not any("ef" in name for name in flows_vs_gd(tmp_path, ef=False, n_test=20))
+    assert not any("sf" in name for name in flows_vs_gd(tmp_path, sf=False, n_test=20))

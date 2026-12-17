@@ -78,7 +78,7 @@ vector-Jacobian product for MAGIC:
 | `sgd`, `momentum`, `adam` | the usual first-order optimizers (full batch when `--batch-size` ≥ `--n-train`) |
 | `sharpness` | GD with step size $\eta \cdot 2 / \text{sharpness}$ |
 | `newton` | damped Newton, $(H + \text{shift}\, I)^{-1}$ times the gradient |
-| `edgeflow` | Edge Flow: averages the gradient at $\theta \pm \epsilon\, v$ along the top eigenvectors $v$ (a power iteration on finite differences of gradients), with the oscillation $\epsilon$ growing while the sharpness exceeds $2/\eta$ |
+| `staggeredflow` | the central flow without higher derivatives: $2k+1$ gradients per step at $\theta$ and $\theta \pm \epsilon\, u_i$ along $k$ tracked eigenvectors (one power iteration per step), eigenvalue $i$ capped at $2(1 - 0.05\,i)/\eta$ |
 | `centralflow` | the central flow: LOBPCG for the top Hessian eigenpairs every step, third derivatives and a small semidefinite complementarity problem once eigenvalues are critical. Its exact adjoint includes the eigenvectors' derivative (MINRES). |
 
 ## Code map
@@ -88,7 +88,7 @@ vector-Jacobian product for MAGIC:
 | [main.py](main.py) | the CLI (`new`, `train`, `retrain`, `magic`) and `Experiment`, which builds everything from `config.json` |
 | [src/magic.py](src/magic.py) | `Magic`: the training loop, checkpoint replay, and the backward pass; `TrainLog`: training with logging |
 | [src/objective.py](src/objective.py) | the loss as a function of the params; Hessian-vector products; eval-set gradients |
-| [src/optimizers.py](src/optimizers.py) | `OptimState` and the first-order optimizers (incl. `EdgeFlowState` and `MixedFlowState`: Hessian-vector products by finite differences of gradients), the learning-rate schedule |
+| [src/optimizers.py](src/optimizers.py) | `OptimState` and the first-order optimizers (incl. `StaggeredFlowState`: the central flow from finite differences of gradients), the learning-rate schedule |
 | [src/second_order.py](src/second_order.py) | optimizers that use Hessians: `SharpnessState`, `NewtonState`, `CentralFlowState` |
 | [src/lobpcg.py](src/lobpcg.py), [src/minres.py](src/minres.py), [src/sdcp.py](src/sdcp.py) | eigensolver, linear solver, and the small dense complementarity solver (with its implicit derivative) |
 | [src/models.py](src/models.py), [src/data.py](src/data.py) | μP models (MLP, CNN/ResNet, ViT); datasets (MNIST, CIFAR-10, a synthetic majority task), subsets and loaders |
@@ -101,5 +101,5 @@ python -m pytest test/                                   # ~80 s on CPU
 python -m pytest test/test_magic.py -k centralflow       # e.g. MAGIC through the central flow vs. finite differences
 ```
 
-The tests check MAGIC against autograd through the whole training run (first-order optimizers, `sharpness`, `edgeflow`),
+The tests check MAGIC against autograd through the whole training run (first-order optimizers, `sharpness`, `staggeredflow`),
 and against finite differences for the central flow. They also test the solvers and run the CLI end to end on tiny CPU configs.
