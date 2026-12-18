@@ -47,6 +47,13 @@ def newton_along(direction: dict[str, Tensor], eigvecs: Sequence[dict[str, Tenso
     return direction
 
 
+def eig_residual(eigvec: dict[str, Tensor], H_eigvec: dict[str, Tensor]) -> Tensor:
+    """|H u - (u^T H u) u| / |H u|: the sine of the angle between u and H u"""
+    curvature = dot(eigvec, H_eigvec)
+    residual = tmap(lambda H_u, u: H_u - curvature * u, H_eigvec, eigvec)
+    return (dot(residual, residual) / dot(H_eigvec, H_eigvec)).sqrt()
+
+
 def stack(vectors: Sequence[dict[str, Tensor]]) -> dict[str, Tensor]:
     """[{name: [*shape]}] -> {name: [k, *shape]}"""
     return tmap(lambda *v: torch.stack(v), *vectors)
@@ -310,26 +317,23 @@ compiled_points_forward = torch.compile(points_forward)  # (module-level: one ca
 
 
 @dataclass(kw_only=True)
-class StaggeredFlowState(OptimState):
-    """Central flow on tracked eigenvectors u_i from `2k + 1` gradients (at `p` and `p +- EPS u_i`), no higher derivatives. Eigenvalue i is
-    capped at `2 (1 - GAP i) / lr`, so the oscillation covariance is diagonal on the eigvecs (`diagonal_sdcp`). Starts with one eigvec and
-    tracks one more once the last one oscillates. `vjp` reads the gradients `step` stored and keeps no loss graph."""
+class PointsState(OptimState):
+    """A step that uses the loss only through its gradients at `_points(t)`; `vjp` reads the gradients `step` stored and keeps no loss graph"""
 
     VMAPPED: ClassVar[bool] = False
-    EPS: ClassVar[float] = 3e-2  # float32 run used 1e-2, tf32 is best at 3e-2
-    SUBSTEPS: ClassVar[int] = 1
-    GAP: ClassVar[float] = 0.05  # between eigs
-    EMA: ClassVar[float] = 0.9  # of the curvature gradients (0: off)
 
-    eigvecs: dict[str, Tensor] = group(lambda state: stack([normalized(random_like_params(state))]))  # {name: [k, *shape]} orthonormal, k = 1 at the start
-    sigma: dict[str, Tensor] = group(lambda state: {"sigma": next(iter(state.params.values())).new_zeros(1)})  # [k] oscillation std along each eigvec
-    curvature_ema: dict[str, Tensor] = group(  # {name: [k, *shape]} weighted sums of the d(u_i^T H u_i)/d(params); empty without EMA
-        lambda state: {name: p.new_zeros(0, *p.shape) for name, p in state.params.items()} if state.EMA else {}
-    )
-    ema_weight: dict[str, Tensor] = aux(  # {"weight": [k]} total weight of each sum
-        lambda state: {"weight": next(iter(state.params.values())).new_zeros(0)} if state.EMA else {}
-    )
     point_grads: dict[str, Tensor] = aux()  # gradients of the step that returned this state {name: [P, *shape]}
+
+    def _points(self, t: int) -> list[dict[str, Tensor]]:
+        raise NotImplementedError
+
+    def _points_update(self, t: int, point_grads: Sequence[dict[str, Tensor]]) -> Self:
+        """The state after step `t` with the gradients at each point"""
+        raise NotImplementedError
+
+    def _reported(self, outputs: Sequence[StepOutput]) -> StepOutput:
+        """The (grads, loss, outputs) `step` returns: those at the first point"""
+        return outputs[0]
 
     def _point_outputs(self, t: int, forward_fn: Forward, weights: Tensor | None, create_graph: bool = False) -> Iterator[StepOutput]:
         """(grads, loss, outputs) at each point"""
@@ -346,10 +350,9 @@ class StaggeredFlowState(OptimState):
             yield {name: g[i] for name, g in grads.items()}, loss, out
 
     def step(self, t: int, forward_fn: Forward, weights: Tensor | None = None, create_graph: bool = False) -> tuple[Self, *StepOutput]:
-        """The outputs are those at `p`"""
         outputs = list(self._point_outputs(t, forward_fn, weights, create_graph))
         grads = [point_grads for point_grads, _, _ in outputs]
-        return replace(self._points_update(t, grads), point_grads=tmap(torch.detach, stack(grads))), *outputs[0]
+        return replace(self._points_update(t, grads), point_grads=tmap(torch.detach, stack(grads))), *self._reported(outputs)
 
     def vjp(self, t: int, forward_fn: Forward, weights: Tensor, next_state: OptimState | None = None) -> Pullback:
         stored = next_state.point_grads if next_state is not None else {}
@@ -369,6 +372,31 @@ class StaggeredFlowState(OptimState):
         d_points, d_weights = fn(forward_fn, stack(points), weights, stack(d_grads), self.FORWARD_MODE)
         return [{name: d[i] for name, d in d_points.items()} for i in range(len(points))], d_weights
 
+
+@dataclass(kw_only=True)
+class StaggeredFlowState(PointsState):
+    """Central flow on tracked eigenvectors u_i from `2k + 1` gradients (at `p` and `p +- EPS u_i`), no higher derivatives. Eigenvalue i is
+    capped at `2 (1 - GAP i) / lr`, so the oscillation covariance is diagonal on the eigvecs (`diagonal_sdcp`). Starts with one eigvec and
+    tracks one more once the last one oscillates."""
+
+    EPS: ClassVar[float] = 1e-2  # float32 run used 1e-2, tf32 is best at 3e-2
+    SUBSTEPS: ClassVar[int] = 1
+    GAP: ClassVar[float] = 0.05  # between eigs
+    EMA: ClassVar[float] = 0.9  # of the curvature gradients (0: off)
+
+    eigvecs: dict[str, Tensor] = group(lambda state: stack([normalized(random_like_params(state))]))  # {name: [k, *shape]} orthonormal, k = 1 at the start
+    sigma: dict[str, Tensor] = group(lambda state: {"sigma": next(iter(state.params.values())).new_zeros(1)})  # [k] oscillation std along each eigvec
+    curvature_ema: dict[str, Tensor] = group(  # {name: [k, *shape]} weighted sums of the d(u_i^T H u_i)/d(params); empty without EMA
+        lambda state: {name: p.new_zeros(0, *p.shape) for name, p in state.params.items()} if state.EMA else {}
+    )
+    ema_weight: dict[str, Tensor] = aux(  # {"weight": [k]} total weight of each sum
+        lambda state: {"weight": next(iter(state.params.values())).new_zeros(0)} if state.EMA else {}
+    )
+
+    @property
+    def n_eigs(self) -> int:
+        return len(next(iter(self.eigvecs.values())))
+
     def _averaged(self, curvature_grads: Sequence[dict[str, Tensor]]) -> tuple[list[dict[str, Tensor]], dict[str, Tensor], dict[str, Tensor]]:
         """(the average of each curvature gradient with this step's, the next `curvature_ema`, the next `ema_weight`)"""
         k = len(curvature_grads)
@@ -377,25 +405,20 @@ class StaggeredFlowState(OptimState):
         weight = self.EMA * grown(self.ema_weight["weight"]) + (1 - self.EMA)
         return [tmap(lambda rows: rows[i] / weight[i], sums) for i in range(k)], sums, {"weight": weight}
 
-    def _offsets(self) -> Tensor:
-        """The finite-difference offset along each eigvec [k]"""
-        eigvecs = next(iter(self.eigvecs.values()))
-        return eigvecs.new_full((len(eigvecs),), self.EPS)
-
     def _points(self, t: int) -> list[dict[str, Tensor]]:
         """`p`, then `p +- offset_i u_i` for each eigvec"""
-        offsets = [tmap(lambda u: scale * u[i], self.eigvecs) for i, scale in enumerate(self._offsets())]
+        offsets = [tmap(lambda u: self.EPS * u[i], self.eigvecs) for i in range(self.n_eigs)]
         return [self.params] + [tmap(lambda p, o: p + sign * o, self.params, offset) for offset in offsets for sign in (1, -1)]
 
     def _points_update(self, t: int, point_grads: Sequence[dict[str, Tensor]]) -> Self:
         lr, step_size = self.lr(t), self.lr(t) / self.SUBSTEPS
         grads, plus_grads, minus_grads = point_grads[0], point_grads[1::2], point_grads[2::2]
-        k, offsets = len(plus_grads), self._offsets()
+        k = len(plus_grads)
         eigvecs = [{name: u[i] for name, u in self.eigvecs.items()} for i in range(k)]
-        H_eigvecs = [tmap(lambda gp, gm: (gp - gm) / (2 * offset), plus, minus) for plus, minus, offset in zip(plus_grads, minus_grads, offsets)]
+        H_eigvecs = [tmap(lambda gp, gm: (gp - gm) / (2 * self.EPS), plus, minus) for plus, minus in zip(plus_grads, minus_grads)]
         curvatures = torch.stack([dot(u, H_u) for u, H_u in zip(eigvecs, H_eigvecs)])  # [k] u_i^T H u_i
         curvature_grads = [  # d(u_i^T H u_i) / d(params)
-            tmap(lambda gp, gm, g: (gp + gm - 2 * g) / offset**2, plus, minus, grads) for plus, minus, offset in zip(plus_grads, minus_grads, offsets)
+            tmap(lambda gp, gm, g: (gp + gm - 2 * g) / self.EPS**2, plus, minus, grads) for plus, minus in zip(plus_grads, minus_grads)
         ]
         reg_grads = tmap(lambda p, g: g + self.wd * p, self.params, grads)
         curvature_ema, ema_weight = self.curvature_ema, self.ema_weight
@@ -416,8 +439,8 @@ class StaggeredFlowState(OptimState):
             H_eigvecs = H_eigvecs + [{name: torch.randn(p.shape, generator=generator).to(p) for name, p in self.params.items()}]
             sigmas = torch.cat([sigmas, sigmas.new_zeros(1)])
         with torch.no_grad():
-            H_norms = torch.stack([dot(H_u, H_u).sqrt() for H_u in H_eigvecs[:k]])
-            per_eig = {"sharpness": curvatures, "oscillation": variances.sqrt(), "eig_percentage": curvatures / H_norms}
+            residuals = torch.stack([eig_residual(u, H_u) for u, H_u in zip(eigvecs, H_eigvecs)])
+            per_eig = {"sharpness": curvatures, "oscillation": variances.sqrt(), "eig_residual": residuals}
             stats = {f"{name}/{i + 1}": value for name, values in per_eig.items() for i, value in enumerate(values.unbind())}
         return replace(
             self, params=params, eigvecs=stack(gram_schmidt(H_eigvecs)), sigma={"sigma": sigmas},
@@ -430,3 +453,62 @@ class StaggeredFlowState(OptimState):
     @property
     def stability_threshold(self) -> float:
         return 2 / self.SUBSTEPS
+
+
+@dataclass(kw_only=True)
+class EdgeFlowState(PointsState):
+    """Central flow on one eigenvector u from 2 gradients, at `p +- sigma u`: their mean is the flow's direction with the variance
+    of the last step, their difference is H u. The variance takes a gradient step on the SDCP objective."""
+
+    ALPHA: ClassVar[float] = 1.0  # the variance's learning rate is ALPHA * lr * variance
+    BETA: ClassVar[float] = 1.0  # sigma >= BETA * lr * |grads|
+    INITIAL_SIGMA: ClassVar[float] = 1e-2  # of the first step only
+
+    eigvecs: dict[str, Tensor] = group(lambda state: stack([normalized(random_like_params(state))]))  # {name: [1, *shape]} unit
+    sigma: dict[str, Tensor] = group(lambda state: {"sigma": next(iter(state.params.values())).new_full((1,), state.INITIAL_SIGMA)})  # [1] oscillation std
+    curvature: dict[str, Tensor] = group(lambda state: {"curvature": next(iter(state.params.values())).new_zeros(0)})  # [1] u^T H u of the last step, [0] before it
+
+    def _points(self, t: int) -> list[dict[str, Tensor]]:
+        """`p + sigma u`, `p - sigma u`"""
+        offset = tmap(lambda u: self.sigma["sigma"] * u[0], self.eigvecs)
+        return [tmap(lambda p, o: p + sign * o, self.params, offset) for sign in (1, -1)]
+
+    def _reported(self, outputs: Sequence[StepOutput]) -> StepOutput:
+        """The mean over the two points; the loss without its rise from the oscillation, sigma^2 / 2 * u^T H u"""
+        (plus_grads, plus_loss, plus_out), (minus_grads, minus_loss, minus_out) = outputs
+        eigvec = {name: u[0] for name, u in self.eigvecs.items()}
+        rise = self.sigma["sigma"][0] / 4 * (dot(eigvec, plus_grads) - dot(eigvec, minus_grads))
+        return tmap(lambda gp, gm: (gp + gm) / 2, plus_grads, minus_grads), (plus_loss + minus_loss) / 2 - rise, (plus_out + minus_out) / 2
+
+    def _points_update(self, t: int, point_grads: Sequence[dict[str, Tensor]]) -> Self:
+        lr, sigma = self.lr(t), self.sigma["sigma"][0]
+        plus_grads, minus_grads = point_grads
+        eigvec = {name: u[0] for name, u in self.eigvecs.items()}
+        grads = tmap(lambda gp, gm: (gp + gm) / 2, plus_grads, minus_grads)  # g + sigma^2 / 2 * d(u^T H u)/d(params)
+        H_eigvec = tmap(lambda gp, gm: (gp - gm) / (2 * sigma), plus_grads, minus_grads)
+        curvature = dot(eigvec, H_eigvec)  # u^T H u
+
+        direction = tmap(lambda p, g: g + self.wd * p, self.params, grads)
+        direction = newton_along(direction, [eigvec], (lr * (curvature + self.wd))[None])
+        params = tmap(lambda p, d: p - lr * d, self.params, direction)
+
+        # gradient step on the SDCP objective
+        curvature_change = (curvature - self.curvature["curvature"]).sum()  # (0 at the first step)
+        sdcp_grad = 2 / lr - self.wd - (curvature + curvature_change)
+        variance = sigma**2 * (1 - self.ALPHA * lr * sdcp_grad)
+        floor = self.BETA * lr * dot(grads, grads).sqrt()
+        next_sigma = variance.clamp_min(floor**2).sqrt()
+
+        with torch.no_grad():
+            stats = {
+                "sharpness/1": curvature, "oscillation/1": next_sigma,
+                "eig_residual/1": eig_residual(eigvec, H_eigvec),
+            }
+        return replace(
+            self, params=params, eigvecs=stack([normalized(H_eigvec)]), sigma={"sigma": next_sigma[None]},
+            curvature={"curvature": curvature[None]}, stats=stats,
+        )
+
+    @property
+    def stability_threshold(self) -> float:
+        return 2

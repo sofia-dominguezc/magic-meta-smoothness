@@ -6,6 +6,7 @@ Notes as of 2026-12-16. Runs: `results/cifar4_3k/` (CNN width 12, 3000 examples,
 
 - **Staggered flow works in fp32**: 2k+1 gradients, 1 substep, no oscillations, and MAGIC through it matches retraining.
 - **TF32 is fine, bf16 is not.** The $1/\text{EPS}^2$ in $\nabla C_{ii}$ is what breaks.
+- **One eigenvector in 2 gradients works** (`EdgeFlowState`, 2026-12-18, `edge_flow/`): probes at $w \pm \sigma u$, no solve. Gradient descent on the SDCP objective, $x \leftarrow x\,(1 + \alpha\,lr\,(C + \Delta C - \text{cap}))$. $\alpha$ needs some tuning: it has to be small enough (0.5 worked, 1 did not).
 - **Open:** a solve without that division (feedback solve below, untested), and fewer gradients (k+1).
 
 ## What is in the code (`StaggeredFlowState`)
