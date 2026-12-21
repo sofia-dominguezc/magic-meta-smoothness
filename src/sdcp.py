@@ -196,3 +196,39 @@ def diagonal_sdcp(a: Tensor, B: Tensor) -> Tensor:
             lowest = violated.nonzero()[0, 0]
             in_support[lowest] = ~in_support[lowest]
     return on_support(a, B, in_support.nonzero()[:, 0])
+
+
+class Spectral(torch.autograd.Function):
+    """A function of the eigenvalues of a symmetric matrix: "sqrt_clamp" max(eigval, 1)^(1/2), "floor_factor" min(eigval, 1)^(-1/2)"""
+
+    @staticmethod
+    def forward(ctx, matrix: Tensor, kind: str) -> Tensor:
+        eigvals, eigvecs = torch.linalg.eigh(matrix)
+        roots = eigvals.clamp_min(1).sqrt() if kind == "sqrt_clamp" else eigvals.clamp(1e-12, 1).sqrt()
+        ctx.save_for_backward(eigvals, eigvecs, roots)
+        ctx.kind = kind
+        return (eigvecs * (roots if kind == "sqrt_clamp" else 1 / roots)) @ eigvecs.T
+
+    @staticmethod
+    def backward(ctx, d_output: Tensor) -> tuple[Tensor, None]:
+        """Daleckii-Krein: divided differences of the function, finite at equal eigenvalues"""
+        eigvals, eigvecs, roots = ctx.saved_tensors
+        free = eigvals > 1 if ctx.kind == "sqrt_clamp" else eigvals < 1  # not clamped
+        mixed = free[:, None] != free[None, :]  # one clamped: the eigenvalues differ
+        gaps = torch.where(mixed, eigvals[:, None] - eigvals[None, :], 1)
+        ratio = torch.where(mixed, (roots[:, None] ** 2 - roots[None, :] ** 2) / gaps, (free[:, None] & free[None, :]).to(gaps))
+        differences = ratio / (roots[:, None] + roots[None, :])  # of the roots
+        if ctx.kind == "floor_factor":  # of their inverses
+            differences = -differences / (roots[:, None] * roots[None, :])
+        rotated = eigvecs.T @ ((d_output + d_output.T) / 2) @ eigvecs
+        return eigvecs @ (rotated * differences) @ eigvecs.T, None
+
+
+def sqrt_clamp(matrix: Tensor) -> Tensor:
+    """The symmetric square root of the symmetric `matrix` [k, k] with its eigenvalues clamped at 1 from below"""
+    return Spectral.apply((matrix + matrix.T) / 2, "sqrt_clamp")
+
+
+def floor_factor(matrix: Tensor) -> Tensor:
+    """The symmetric Q with Q L of singular values max(those of L, 1), for `matrix` = L L^T"""
+    return Spectral.apply((matrix + matrix.T) / 2, "floor_factor")

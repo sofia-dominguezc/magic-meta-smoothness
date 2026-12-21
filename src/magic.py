@@ -14,7 +14,7 @@ from torch import Tensor
 from src.data import Loader
 from src.lobpcg import hessian_eigs
 from src.logging import Logger, l2_norm
-from src.objective import Objective, metrics
+from src.objective import Objective, hvp_from_forward, metrics
 from src.optimizers import OptimState
 from src.second_order import SecondOrderState, chunked_hvp
 
@@ -332,7 +332,10 @@ class TrainLog:
         """The eigenvalues, curvatures and stability threshold of the batch Hessian at step `t`"""
         log, carry, params = self.logger.log, self.carry, state.params
         X, Y, _ = self.magic.loader.get_batch(t)
-        hvp_fn = self.magic.objective.hvp_fn(params, X, Y)
+        if self.magic.compile and not isinstance(state, SecondOrderState):
+            hvp_fn = hvp_from_forward(functools.partial(self.magic.objective.forward, X=X, Y=Y), params, compile=True)
+        else:
+            hvp_fn = self.magic.objective.hvp_fn(params, X, Y)
         eigvecs = carry.setdefault("eigvecs", {})  # sign -> {name: [k, *shape]}, LOBPCG's warm start
         for sign, k in ((1, self.n_top_eigs), (-1, self.n_neg_eigs)):
             if k == 0:

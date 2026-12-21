@@ -9,7 +9,7 @@ from src.objective import cross_entropy, Objective
 from src.lobpcg import hessian_eigs
 from src.magic import Magic, TrainLog
 from src.models import MLP, Linear, ResNet, SimpleCNN, ViT
-from src.optimizers import AdamState, EdgeFlowState, LRSchedule, SGDMomentumState, SGDState, StaggeredFlowState
+from src.optimizers import AdamState, EdgeFlowState, LRSchedule, MomentumFlowState, ProbeFlowState, SGDMomentumState, SGDState, StaggeredFlowState
 from src.second_order import CentralFlowState, NewtonState, SharpnessState
 from src.logging import Logger, l2_norm
 
@@ -30,6 +30,10 @@ def setup(optimizer: str, **kwargs):
         state = StaggeredFlowState(params=params, lr=LRSchedule(1.0), wd=0.01)
     elif optimizer == "edgeflow":
         state = EdgeFlowState(params=params, lr=LRSchedule(1.0), wd=0.01)
+    elif optimizer == "momentumflow":
+        state = MomentumFlowState(params=params, lr=LRSchedule(1.0), wd=0.01)
+    elif optimizer == "probeflow":
+        state = ProbeFlowState(params=params, lr=LRSchedule(1.0), wd=0.01)
     elif optimizer == "centralflow":  # 4 warm-start vectors: several critical eigenvalues found at the first step (not one per step)
         eigvecs = {k: torch.randn(4, *p.shape, generator=torch.Generator().manual_seed(0), dtype=p.dtype) for k, p in params.items()}
         state = CentralFlowState(params=params, lr=LRSchedule(1.0), wd=0.01, eigvecs=eigvecs)
@@ -69,7 +73,7 @@ def test_replay_reconstructs_training(n_steps, passes):
             assert torch.equal(x, y)
 
 
-@pytest.mark.parametrize("optimizer", ["staggeredflow", "edgeflow"])
+@pytest.mark.parametrize("optimizer", ["staggeredflow", "edgeflow", "probeflow"])
 def test_vmapped_points_match_one_at_a_time(optimizer, float64, monkeypatch):
     """`VMAPPED` changes neither the trained state nor MAGIC's df/dw"""
     magic, _, test_loader, state = setup(optimizer)
@@ -84,19 +88,21 @@ def test_vmapped_points_match_one_at_a_time(optimizer, float64, monkeypatch):
     torch.testing.assert_close(*d_weights)
 
 
-@pytest.mark.parametrize("optimizer", ["sgd", "momentum", "adam", "sharpness", "staggeredflow", "edgeflow"])
-def test_magic_matches_autograd_through_training(optimizer, float64):
+@pytest.mark.parametrize("optimizer", ["sgd", "momentum", "adam", "sharpness", "staggeredflow", "edgeflow", "probeflow", "momentumflow"])
+def test_magic_matches_autograd_through_training(optimizer, float64, monkeypatch):
     """MAGIC's df/dw must equal autograd through the whole unrolled training (for the sharpness step: through the
     Rayleigh quotient of the detached eigenvector, the same expression)."""
     magic, train_ds, test_loader, state = setup(optimizer)
     n_steps, eval_sets = 11, [torch.arange(10), torch.arange(20, 50)]
-    if optimizer in ("staggeredflow", "edgeflow"):  # above the edge: the oscillation is on for some steps
+    monkeypatch.setattr(EdgeFlowState, "EIG_ENTRY", 0.4)  # (the eigvecs join early)
+    if optimizer in ("staggeredflow", "edgeflow", "probeflow", "momentumflow"):  # above the edge: the oscillation is on for some steps
         X, Y, _ = magic.loader.get_batch(0)
         sharpness = hessian_eigs(magic.objective.hvp_fn(state.params, X, Y), {k: u[0] for k, u in state.eigvecs.items()}, batched=False, rtol=1e-8)[0]
         state = replace(state, lr=LRSchedule(2.5 / sharpness.item()))
         states = [s for _, s, *_ in magic.train.trace(state, n_steps=n_steps, pbar=False)]
         oscillation = [s.stats["oscillation/1"].item() for s in states[1:]]
         assert max(oscillation) > 1e-2 and (optimizer == "edgeflow" or min(oscillation) == 0), oscillation
+        assert optimizer != "edgeflow" or states[-1].n_eigs > states[n_steps // 2].n_eigs > 1  # eigvecs in the covariance
     outputs, d_weights = backprop(magic, state, n_steps, [test_loader.dataset.examples(idx) for idx in eval_sets])
 
     w = torch.ones(len(train_ds), requires_grad=True)
@@ -387,3 +393,60 @@ def test_mu_linear_init():
     torch.testing.assert_close((readout.mult * readout.weight).var().item(), 1 / 256**2, rtol=0.2, atol=0)
 
 
+
+
+def test_edgeflow_exact_hvp(float64, monkeypatch):
+    """With HVP the curvature is U^T H U of the autograd Hessian, and eigvecs still join the covariance."""
+    monkeypatch.setattr(EdgeFlowState, "EIG_ENTRY", 0.4)
+    monkeypatch.setattr(EdgeFlowState, "HVP", True)
+    magic, _, _, state = setup("edgeflow")
+    X, Y, _ = magic.loader.get_batch(0)
+    hvp_fn = magic.objective.hvp_fn(state.params, X, Y)
+    sharpness = hessian_eigs(hvp_fn, {k: u[0] for k, u in state.eigvecs.items()}, batched=False, rtol=1e-8)[0]
+    state = replace(state, lr=LRSchedule(2.5 / sharpness.item()))
+    states = [s for _, s, *_ in magic.train.trace(state, n_steps=8, pbar=False)]
+    H_eigvec = hvp_fn({k: u[0] for k, u in state.eigvecs.items()})
+    curvature = sum((u[0] * H_eigvec[name]).sum() for name, u in state.eigvecs.items())
+    torch.testing.assert_close(states[1].stats["ritz_eigs/1"], curvature)
+    assert states[-1].n_eigs > 2 and all(torch.isfinite(p).all() for p in states[-1].params.values())
+
+
+def test_edgeflow_simplex(float64, monkeypatch):
+    """With SIMPLEX the step takes k + 3 gradients and eigvecs still join the covariance."""
+    for name, value in {"EIG_ENTRY": 0.4, "SIMPLEX": True, "UNIT_PROBES": True}.items():
+        monkeypatch.setattr(EdgeFlowState, name, value)
+    magic, _, _, state = setup("edgeflow")
+    X, Y, _ = magic.loader.get_batch(0)
+    sharpness = hessian_eigs(magic.objective.hvp_fn(state.params, X, Y), {k: u[0] for k, u in state.eigvecs.items()}, batched=False, rtol=1e-8)[0]
+    state = replace(state, lr=LRSchedule(2.5 / sharpness.item()))
+    states = [s for _, s, *_ in magic.train.trace(state, n_steps=8, pbar=False)]
+    assert states[-1].n_eigs > 2 and all(torch.isfinite(p).all() for p in states[-1].params.values())
+    assert len(states[-1]._points(8)) == states[-1].n_eigs + 2
+    vertices, _ = states[-1]._simplex(8)
+    torch.testing.assert_close(vertices.T @ vertices, torch.eye(states[-1].n_eigs - 1))
+    torch.testing.assert_close(vertices.sum(0), torch.zeros(states[-1].n_eigs - 1), rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("switches", [
+    {"SIMPLEX": True, "SIMPLEX_PAIRED": True, "UNIT_PROBES": True}, {"SIMPLEX": True, "SIMPLEX_PAIRED": True, "SIMPLEX_HOLD": True, "UNIT_PROBES": True},
+    {"HALF_PROBES": True},
+])
+def test_edgeflow_probe_variants(switches, float64, monkeypatch):
+    """Opposite simplexes on consecutive steps and half-length probes: eigvecs still join the covariance."""
+    for name, value in ({"EIG_ENTRY": 0.4} | switches).items():
+        monkeypatch.setattr(EdgeFlowState, name, value)
+    magic, _, _, state = setup("edgeflow")
+    X, Y, _ = magic.loader.get_batch(0)
+    sharpness = hessian_eigs(magic.objective.hvp_fn(state.params, X, Y), {k: u[0] for k, u in state.eigvecs.items()}, batched=False, rtol=1e-8)[0]
+    state = replace(state, lr=LRSchedule(2.5 / sharpness.item()))
+    states = [s for _, s, *_ in magic.train.trace(state, n_steps=12, pbar=False)]
+    last = states[-1]
+    assert last.n_eigs > 1 and all(torch.isfinite(p).all() for p in last.params.values())
+    if "SIMPLEX" in switches:
+        torch.testing.assert_close(last._simplex(13)[0], -last._simplex(12)[0])
+        assert all(torch.allclose(u, v) for u, v in zip(states[3].eigvecs.values(), states[2].eigvecs.values()))  # held on the even step
+        if "SIMPLEX_HOLD" in switches:
+            torch.testing.assert_close(states[5].stats["ritz_eigs/1"], torch.linalg.eigvalsh(states[4].curvature["curvature"])[-1])  # step 4 acts on step 3's
+            torch.testing.assert_close(states[5].stats["force_norm/step"], sum(f.square().sum() for f in states[4].held_force.values()).sqrt())
+    else:
+        assert len(last._points(12)) == 3 * last.n_eigs

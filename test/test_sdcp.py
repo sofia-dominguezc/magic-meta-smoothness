@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from src.sdcp import diagonal_sdcp, sdcp, symmetric_basis
+from src.sdcp import diagonal_sdcp, sdcp, symmetric_basis, sqrt_clamp
 
 
 def problem(k: int, seed: int, shift: float = 0.0):
@@ -61,3 +61,13 @@ def test_diagonal_sdcp_is_complementary(k, float64):
         assert x.min() >= 0 and slack.min() >= -1e-9 and (x * slack).abs().max() <= 1e-9
         sizes.add(int((x > 0).sum()))
     assert len(sizes) > 1 or k == 1
+
+
+@pytest.mark.parametrize("eigvals", [[3.0, 2.0, 0.5, 0.2], [2.0, 2.0, 2.0, 0.3], [1.5, 1.5, 0.4, 0.4]])  # (equal ones too)
+def test_sqrt_clamp(eigvals):
+    basis = torch.linalg.qr(torch.randn(4, 4, dtype=torch.float64, generator=torch.Generator().manual_seed(0)))[0]
+    eigvals = torch.tensor(eigvals, dtype=torch.float64)
+    matrix = ((basis * eigvals) @ basis.T).requires_grad_()
+    torch.testing.assert_close(sqrt_clamp(matrix), (basis * eigvals.clamp_min(1).sqrt()) @ basis.T)
+    assert torch.autograd.gradcheck(sqrt_clamp, matrix, eps=1e-7, atol=1e-5)
+
