@@ -80,7 +80,7 @@ def taylor_step(magic: Magic, t: int, state: OptimState, a: OptimState, b: Optim
     def step(tensors: list[Tensor]) -> tuple[Tensor, ...]:
         s = state.unflatten(tensors)
         grads = torch.func.grad(lambda params: magic.objective.forward(params, X, Y)[0])(s.params)
-        return tuple(s._update(t, grads))
+        return tuple(s._update(t, grads)[0])
 
     new, da, db = taylor(step, [x.detach() for x in state], list(a), list(b))
     return state.unflatten(new), state.unflatten(da), state.unflatten(db)

@@ -1,7 +1,7 @@
 """Semidefinite complementarity problems (`sdcp`): the PSD matrix X with A + B[X] PSD and <X, A + B[X]> = 0, which the
 central flow solves at every step (Cohen et al. 2024; their solver is CVXPY:
 https://github.com/centralflows/centralflows/blob/main/src/sdcp.py). Here by Newton's method on the small dense problem
-(from an interior point method's iterates when needed), differentiable in (A, B) without differentiating through its iterations.
+(from an interior point method's iterates when needed), differentiable in (A, B) without differentiating through its iterations (`SDCP`).
 Also MINRES (`minres`), translated from GPyTorch's linear_operator (MIT):
 https://github.com/cornellius-gp/linear_operator/blob/main/linear_operator/utils/minres.py"""
 
@@ -101,18 +101,32 @@ def solve_sdcp(A_coords: Tensor, B_coords: Tensor, basis: Tensor, tol: float = 1
     return X, -step * torch.linalg.lstsq(jacobian, projection_jacobian).solution
 
 
-def sdcp(A: Tensor, B: Tensor) -> Tensor:
+class SDCP(torch.autograd.Function):
     """The PSD X [k, k] with A + B[X] PSD and <X, A + B[X]> = 0, i.e. the minimizer of <A, X> + <X, B[X]> / 2 over the PSD cone.
     A [k, k] symmetric; B [k, k, k, k] a PSD operator on symmetric matrices, B[X]_ij = sum_kl B_ijkl X_kl.
-    Differentiable in (A, B) by the implicit function theorem (the solver runs detached, in float64 on the CPU)."""
-    k = A.shape[0]
-    basis = symmetric_basis(k)
-    to_coords = basis.to(A).T
-    A_coords, B_coords = to_coords @ A.flatten(), to_coords @ B.reshape(k * k, k * k) @ to_coords.T
-    X, sensitivity = (t.to(A) for t in solve_sdcp(A_coords.detach().double().cpu(), B_coords.detach().double().cpu(), basis))
-    slack = A_coords + B_coords @ X
-    X = X + sensitivity @ (slack - slack.detach())  # the same value, with the solution's derivative
-    return (to_coords.T @ X).reshape(k, k)
+    Differentiable in (A, B) by the implicit function theorem (the solver runs in float64 on the CPU)."""
+
+    @staticmethod
+    def forward(ctx, A: Tensor, B: Tensor) -> Tensor:
+        k = A.shape[0]
+        basis = symmetric_basis(k)
+        to_coords = basis.to(A).T
+        A_coords, B_coords = to_coords @ A.flatten(), to_coords @ B.reshape(k * k, k * k) @ to_coords.T
+        X, sensitivity = (t.to(A) for t in solve_sdcp(A_coords.double().cpu(), B_coords.double().cpu(), basis))
+        ctx.save_for_backward(to_coords, X, sensitivity)
+        return (to_coords.T @ X).reshape(k, k)
+
+    @staticmethod
+    def backward(ctx, d_X: Tensor) -> tuple[Tensor, Tensor]:
+        """dX = sensitivity @ (dA + dB[X]), in the symmetric basis"""
+        to_coords, X, sensitivity = ctx.saved_tensors
+        k = d_X.shape[0]
+        d_slack = sensitivity.T @ (to_coords @ d_X.flatten())
+        d_A, d_B = to_coords.T @ d_slack, to_coords.T @ torch.outer(d_slack, X) @ to_coords
+        return d_A.reshape(k, k), d_B.reshape(k, k, k, k)
+
+
+sdcp = SDCP.apply
 
 
 Operator = Callable[[Tensor], Tensor]  # [n, m] -> [n, m], evaluated on each column (like `torch_lobpcg`'s A)
@@ -181,18 +195,18 @@ def minres(
 
 def diagonal_sdcp(a: Tensor, B: Tensor) -> Tensor:
     """The SDCP on diagonal matrices: x [k] >= 0 with a + B x >= 0 and <x, a + B x> = 0 (B [k, k] positive definite).
-    The support of x is found by Murty's pivoting (detached, float64), then x is the differentiable solve on it."""
-    on_support = lambda vector, matrix, support: torch.zeros_like(vector).index_add(
-        0, support, torch.linalg.solve(matrix[support][:, support], -vector[support])
-    )
+    The support of x is found by Murty's pivoting (detached, float64), then x is the differentiable solve on it.
+    No CPU sync: `4 k + 4` pivots, whether it has converged or not (random problems need up to ~2.5 k)."""
+    def on_support(vector: Tensor, matrix: Tensor, in_support: Tensor) -> Tensor:
+        """The solve on the support, 0 off it (there: the identity)"""
+        system = torch.where(in_support[:, None] & in_support[None, :], matrix, torch.diag((~in_support).to(matrix.dtype)))
+        return torch.linalg.solve_ex(system, torch.where(in_support, -vector, 0)).result
+
     with torch.no_grad():
         a64, B64 = a.double(), B.double()
         in_support = torch.zeros(len(a), dtype=torch.bool, device=a.device)
-        while True:
-            x = on_support(a64, B64, in_support.nonzero()[:, 0])
+        for _ in range(4 * len(a) + 4):
+            x = on_support(a64, B64, in_support)
             violated = torch.where(in_support, x, a64 + B64 @ x) < 0  # negative x_i on the support, negative slack off it
-            if not violated.any():
-                break
-            lowest = violated.nonzero()[0, 0]
-            in_support[lowest] = ~in_support[lowest]
-    return on_support(a, B, in_support.nonzero()[:, 0])
+            in_support = in_support ^ (violated & (violated.cumsum(0) == 1))  # the lowest one joins or leaves
+    return on_support(a, B, in_support)

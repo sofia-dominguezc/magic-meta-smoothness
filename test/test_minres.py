@@ -5,7 +5,8 @@ import torch
 from torch.func import functional_call
 
 from src.lobpcg import flatten, hessian_eigs, unflatten
-from src.optimizers import dot
+from src.optimizers import backward
+from src.vectors import dot
 from src.objective import cross_entropy, hvp_from_grads
 from src.sdcp import minres
 from test.test_magic import setup
@@ -85,7 +86,7 @@ def test_minres_damped_hessian(float64):
 def newton_step_unrolled(s, t: int, grads: dict[str, torch.Tensor]):
     """`NewtonState.step` with the graph kept through the MINRES iterations (HVPs with create_graph) and through the
     shift (the Rayleigh quotient of the detached eigenvector): autograd through it is the exact derivative of the truncated
-    solve, which `NewtonState.vjp` (implicit) matches up to the tolerance."""
+    solve, which the backward of `NewtonState.step` (`ShiftedSolve`) matches up to the tolerance."""
     hvp_fn, shapes = hvp_from_grads(grads, s.params), {k: p.shape for k, p in s.params.items()}
     _, v, _ = hessian_eigs(hvp_fn, s.eigvec, sign=-1, batched=False)
     min_eig = dot(v, hvp_fn(v, create_graph=True))
@@ -100,10 +101,10 @@ def newton_step_unrolled(s, t: int, grads: dict[str, torch.Tensor]):
 
 def test_newton_state(float64):
     """The damped Newton step moves by lr (H + (wd + shift) I)^-1 (g + wd p) (dense Hessian) with the shift from the most
-    negative eigenvalue, and saves the direction and the stats (aux: no MAGIC state); its `vjp` matches autograd through
+    negative eigenvalue, and saves the direction and the stats (aux: no MAGIC state); its backward matches autograd through
     `newton_step_unrolled`, and so does MAGIC through a training of such steps."""
     magic, train_ds, test_loader, state = setup("newton")
-    assert state.groups == ("params",) and state.aux_groups == ("stats", "newton", "eigvec") and len(list(state)) == len(state.params)
+    assert state.groups == ("params",) and state.aux_groups == ("stats", "saved_grads", "newton", "eigvec") and len(list(state)) == len(state.params)
     X, Y, idx = magic.loader.get_batch(0)
     sizes = [p.numel() for p in state.params.values()]
     s = state.apply(lambda t: t.clone().requires_grad_())
@@ -120,7 +121,7 @@ def test_newton_state(float64):
     forward_fn = lambda p, weights: ((weights[idx] * cross_entropy(functional_call(magic.objective.model, p, (X,)), Y)).mean(), None)
     new = s.step(0, forward_fn, w)[0]
     min_eig = torch.linalg.eigvalsh(H)[0]
-    assert min_eig < 0 and state._shift(new.stats["eig/-1"]) > state.damping  # the shift is active: the Rayleigh term of `vjp` is tested
+    assert min_eig < 0 and state._shift(new.stats["eig/-1"]) > state.damping  # the shift is active: the Rayleigh term of the backward is tested
     torch.testing.assert_close(new.stats["eig/-1"], min_eig, rtol=0.1, atol=0)  # (LOBPCG rtol, from a random start)
     x = torch.linalg.solve(H + state._shift(new.stats["eig/-1"]) * torch.eye(len(rhs)), rhs)
     torch.testing.assert_close(torch.cat([(p - new.params[k]).flatten() for k, p in s.params.items()]), x, rtol=1e-7, atol=1e-9)
@@ -132,9 +133,8 @@ def test_newton_state(float64):
     g = torch.Generator().manual_seed(0)
     d_state = new.apply(lambda t: torch.randn(2, *t.shape, generator=g))  # 2 cotangents on the new state (aux ignored)
     expected = torch.autograd.grad(list(newton_step_unrolled(s, 0, grads)), [*s, w], list(d_state), is_grads_batched=True, retain_graph=True)
-    pullback = s.vjp(0, forward_fn, w)
-    per_fn = [pullback(d_state.apply(lambda d: d[i])) for i in range(2)]
-    cotangents = [torch.stack(d) for d in zip(*([*d_s, d_w] for d_s, d_w in per_fn))]
+    stepped = s.step(0, forward_fn, w, known=new)[0]
+    cotangents = [torch.stack(d) for d in zip(*(backward(stepped, d_state.apply(lambda d: d[i]), [*s, w]) for i in range(2)))]
     assert len(cotangents) == len(expected) == len(sizes) + 1
     for a, b in zip(cotangents, expected):
         torch.testing.assert_close(a, b, rtol=1e-6, atol=1e-8)

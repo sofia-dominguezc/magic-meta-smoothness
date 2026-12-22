@@ -14,6 +14,7 @@ from torch import Tensor
 
 EMA_HALF_LIFE = 10  # steps, for the smoothing of the plots (whatever the logging interval)
 LOG_PANELS = ("d_state", "d_weights", "param_norm", "grad_norm", "tangent_norm")  # panels in log scale
+Y_LIMITS = {"eig_residual": (0, 0.2)}  # fixed y range of a panel
 EIG_STATS = ("eig_iters", "newton_iters", "residual", "n_critical", "oscillation")  # a second-order step's stats, eig-related
 
 
@@ -100,6 +101,7 @@ def plot_metrics(
             ax.legend(fontsize=7)
         log_scale = panel.split("/")[0] in LOG_PANELS or panel in log_panels
         ax.set(title=panel, xlabel="step", yscale=yscale if yscale and (log_scale or panel == "eig") else "log" if log_scale else "linear")
+        ax.set_ylim(Y_LIMITS.get(panel))
         ax.title.set_fontsize(9)
     fig.savefig(path.with_suffix(".png"), dpi=150)
 

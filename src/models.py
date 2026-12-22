@@ -7,6 +7,7 @@ import math
 
 import torch
 from torch import Tensor, nn
+from torch.autograd.forward_ad import unpack_dual
 import torch.nn.functional as F
 
 
@@ -42,6 +43,9 @@ class Conv2d(nn.Conv2d):
 
 def norm(x: Tensor, dims: int | tuple[int, ...], eps: float = 1e-5) -> Tensor:
     """Parameter-free layer norm over `dims`."""
+    # (native kernel, ~4x faster; not F.layer_norm: its grad of jvp is wrong in 2.14. PolyTensors and `ForwardMode`'s duals need the primitives)
+    if type(x) is Tensor and dims == tuple(range(1, x.ndim)) and unpack_dual(x).tangent is None:
+        return F.group_norm(x, 1, eps=eps)
     x = x - x.mean(dims, keepdim=True)
     return x * torch.rsqrt(x.pow(2).mean(dims, keepdim=True) + eps)
 

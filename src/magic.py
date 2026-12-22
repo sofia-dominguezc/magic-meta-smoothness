@@ -14,8 +14,8 @@ from torch import Tensor
 from src.data import Loader
 from src.lobpcg import hessian_eigs
 from src.logging import Logger, l2_norm
-from src.objective import Objective, metrics
-from src.optimizers import OptimState
+from src.objective import Objective, hvp_from_forward, metrics
+from src.optimizers import OptimState, backward
 from src.second_order import SecondOrderState, chunked_hvp
 
 
@@ -107,7 +107,7 @@ class TaylorMode(Stepper):
 
     def detach(self, next_state: OptimState) -> OptimState:
         self.coeffs = [next_state.unflatten([s.coeffs[k].detach() for s in next_state]) for k in range(1, len(self.coeffs) + 1)]
-        return next_state.unflatten([s.value.detach() for s in next_state])
+        return next_state.apply(lambda s: s.value if isinstance(s, PolyTensor) else s)  # (the saved gradients too)
 
     def value(self, x: Any) -> Tensor:  # (a `PolyTensor`)
         return x.value.detach()
@@ -141,7 +141,7 @@ class Magic:
         stepper: Stepper = Stepper(), pbar: bool = True,
     ) -> Generator[tuple[int, OptimState, dict[str, Tensor] | None, dict[str, Tensor]], None, OptimState]:
         """Train on steps [start, start + n_steps) and return the trained state.
-        Yields (t, state_t, grads_t, metrics_t = the step's loss, mean metrics and stats)
+        Yields (t, state_t, update_t = the step's direction, metrics_t = the step's loss, mean metrics and stats)
         """
         state = init_state.apply(lambda t: t.to(self.device, non_blocking=True, copy=True))
         second_order = isinstance(state, SecondOrderState)
@@ -150,7 +150,7 @@ class Magic:
         if weights is not None:
             weights = weights.to(self.device, non_blocking=True)
         forward_fn = self.objective.forward
-        if self.compile and not second_order and not getattr(state, "VMAPPED", False):  # (a vmapped state compiles its own forward)
+        if self.compile and not second_order:
             forward_fn = torch.compile(forward_fn)
 
         for t in tqdm(range(start, start + n_steps), disable=not pbar, desc="train"):
@@ -160,7 +160,7 @@ class Magic:
             with stepper.attach(state) as state:  # compute forward-mode derivatives
                 for p in state.params.values():
                     p.requires_grad_()
-                next_state, grads, loss, out = state.step(t, forward_step, None if weights is None else weights[idx])
+                next_state, update, loss, out = state.step(t, forward_step, None if weights is None else weights[idx])
                 next_state = stepper.detach(next_state)
 
             train_metrics = {
@@ -168,7 +168,7 @@ class Magic:
                 **{k: v.mean() for k, v in metrics(stepper.value(out), Y).items()},
                 **next_state.stats,
             }
-            yield t, state.apply(lambda s: s.detach()), {k: g.detach() for k, g in grads.items()}, train_metrics
+            yield t, state.apply(lambda s: s.detach()), {k: stepper.value(u) for k, u in update.items()}, train_metrics
             state = next_state
 
         yield start + n_steps, state, None, {}
@@ -200,7 +200,8 @@ class Magic:
         log: Logger | None = None, eval_sets: Sequence[tuple[Tensor, Tensor]] = (),
     ) -> tuple[OptimState, Tensor]:
         """MAGIC: backpropagate `d_state` = df/ds_{start + n_steps} [#fns, ...] (see `OptimState.cotangent`)
-        `log`: gets, per step and fn i, "f/i" = f_i(s_t) on the examples (X_i, Y_i) of `eval_sets`, "d_state/i" and "d_weights/i"
+        `log`: gets, per step and fn i, "f/i" = f_i(s_t) on the examples (X_i, Y_i) of `eval_sets`, "d_state/i" (and
+        "d_state/i <group>" of each group of the state, if several: lines of the same panel) and "d_weights/i"
         Returns: (df/ds_start, df/dw [#fns, N])
         """
         d_state = d_state.apply(lambda t: t.to(self.device))
@@ -217,20 +218,22 @@ class Magic:
             state = state.apply(lambda t: t.detach().to(self.device, non_blocking=True).requires_grad_())
 
             weights = torch.ones(len(indices), device=self.device, dtype=X.dtype).requires_grad_()
-            pullback = state.vjp(t, lambda params, w: self.objective.forward(params, X, Y, w), weights, next_state)
-            per_fn = [pullback(d_state.apply(lambda d: d[i])) for i in range(n_fns)]  # (d_state_i, d_weights_i)
-
-            d_state = d_state.unflatten(torch.stack(d) for d in zip(*(list(d_state_i) for d_state_i, _ in per_fn)))
-            d_batch_weights = torch.stack([d_weights_i for _, d_weights_i in per_fn])
+            step_fn = lambda params, w: self.objective.forward(params, X, Y, w)
+            stepped = state.step(t, step_fn, weights, known=next_state)[0]
+            per_fn = [backward(stepped, d_state.apply(lambda d: d[i]), [*state, weights]) for i in range(n_fns)]  # (*d_state_i, d_weights_i)
+            *per_tensor, d_batch_weights = (torch.stack(d) for d in zip(*per_fn))
+            d_state = d_state.unflatten(per_tensor)
             next_state = state
             d_weights.index_add_(-1, indices, d_batch_weights)
 
             if log is not None:
                 params = {k: p.detach() for k, p in state.params.items()}
+                groups = d_state.groups if len(d_state.groups) > 1 else ()
                 for i, (X_i, Y_i) in enumerate(eval_sets):
                     log.log(t, **{
                         f"f/{i}": self.objective.forward(params, X_i, Y_i)[0],
                         f"d_state/{i}": l2_norm(d[i] for d in d_state),
+                        **{f"d_state/{i} {group}": l2_norm(d[i] for d in getattr(d_state, group).values()) for group in groups},
                         f"d_weights/{i}": d_batch_weights[i].double().norm(),
                     })
         pbar.close()
@@ -255,14 +258,15 @@ HAS_NVML = importlib.util.find_spec("pynvml") is not None  # `torch.cuda.utiliza
 @dataclass
 class TrainLog:
     """`Magic.train` logging the scalars it yields (loss, metrics, stats) and:
-    - "lr" if scheduled, "param_norm", "grad_norm", "grad_displacement" = |g_t - g_{t-1}| / |g_{t-1}|, "gpu_gb", "gpu_util"
+    - "lr" if scheduled, "param_norm", "grad_norm" and "grad_displacement" = |u_t - u_{t-1}| / |u_{t-1}| of the step's update u_t
+      (its direction: the gradient for SGD), "gpu_gb", "gpu_util"
     - `tangent`: "tangent_norm" of ds_t/ds_start v for a random v (forward-mode AD)
     - every `eval_every` steps: "test_<name>" on `n_test` random test examples (None: all; always at the last step),
       "test_<name>/ema" with the EMA of the params of decay `ema_decay` (0: none)
     - every `eig_every` steps, of the Hessian H of the batch loss: "eig/i" the top (i > 0) and most negative (i < 0) eigenvalues,
       "eig/threshold" = stability threshold / step size, and with `curvature`, "<v>_hess/Hv" = |H v| / |v| and
-      "<v>_hess/vHv" = v^T H v / v^T v along v = the gradient ("grad"), the tangent and params - EMA
-    `carry`: what the logs keep between steps (EMA, previous gradients, LOBPCG's eigenvectors, tangent); a training continued
+      "<v>_hess/vHv" = v^T H v / v^T v along v = the update ("grad"), the tangent and params - EMA
+    `carry`: what the logs keep between steps (EMA, previous update, LOBPCG's eigenvectors, tangent); a training continued
     at step t starts from the `carry` of the step t that `train.trace` yielded
     """
 
@@ -290,49 +294,52 @@ class TrainLog:
                 tangent = [torch.randn(s.shape, generator=g, dtype=torch.float32).to(self.magic.device, s.dtype) for s in init_state]
                 self.carry["tangent"] = [v / l2_norm(tangent).to(v.dtype) for v in tangent]
             stepper = ForwardMode(init_state.unflatten(self.carry["tangent"]))
-        for t, state, grads, scalars in self.magic.train.trace(init_state, n_steps=n_steps, start=start, stepper=stepper):
+        for t, state, update, scalars in self.magic.train.trace(init_state, n_steps=n_steps, start=start, stepper=stepper):
             yield t, state
-            self.log(t, state, grads)
+            self.log(t, state, update)
             self.logger.log(t, **scalars)
             if isinstance(stepper, ForwardMode):
                 self.carry["tangent"] = list(stepper.tangent)
         return state.apply(lambda s: s.cpu())
 
-    def log(self, t: int, state: OptimState, grads: dict[str, Tensor] | None):
-        """The logs of step `t`: of its state and gradients (None: the final state)"""
+    def log(self, t: int, state: OptimState, update: dict[str, Tensor] | None):
+        """The logs of step `t`: of its state and update (None: the final state)"""
         log, carry, params = self.logger.log, self.carry, state.params
         if state.lr.kind != "constant" or state.lr.warmup:
             log(t, lr=torch.tensor(state.lr(t)))
         if "tangent" in carry:
             log(t, tangent_norm=l2_norm(carry["tangent"]))
-        if grads is not None:
-            log(t, param_norm=l2_norm(params.values()), grad_norm=l2_norm(grads.values()))
+        if update is not None:
+            log(t, param_norm=l2_norm(params.values()), grad_norm=l2_norm(update.values()))
             if "prev_grads" in carry:
-                grad_diff = [g - carry["prev_grads"][k] for k, g in grads.items()]
+                grad_diff = [u - carry["prev_grads"][k] for k, u in update.items()]
                 log(t, grad_displacement=l2_norm(grad_diff) / l2_norm(carry["prev_grads"].values()))
-            carry["prev_grads"] = grads
+            carry["prev_grads"] = update
             if t % self.eig_every == 0 and (self.n_top_eigs or self.n_neg_eigs or self.curvature):
-                self.log_hessian(t, state, grads)
+                self.log_hessian(t, state, update)
         if self.ema_decay:
             carry["ema"] = {k: p + self.ema_decay * (carry["ema"][k] - p) for k, p in params.items()} if "ema" in carry else params
-        if self.eval_every and (t % self.eval_every == 0 or grads is None):
+        if self.eval_every and (t % self.eval_every == 0 or update is None):
             test_ds = self.test_loader.dataset
-            indices = torch.arange(len(test_ds)) if self.n_test is None or grads is None else test_ds.subset(self.n_test, index=t)
+            indices = torch.arange(len(test_ds)) if self.n_test is None or update is None else test_ds.subset(self.n_test, index=t)
             for suffix, test_params in {"": params, "/ema": carry.get("ema")}.items():
                 if test_params is not None:
                     loss, test_metrics = self.magic.objective.eval_loss(test_params, self.test_loader.iter_batches(indices))
                     log(t, **{f"test_{k}{suffix}": m for k, m in {"loss": loss, **test_metrics}.items()})
-        if grads is not None and next(iter(params.values())).is_cuda:
+        if update is not None and next(iter(params.values())).is_cuda:
             log(t, gpu_gb=torch.tensor(torch.cuda.max_memory_allocated() / 2**30))
             torch.cuda.reset_peak_memory_stats()
             if HAS_NVML:
                 log(t, gpu_util=torch.tensor(float(torch.cuda.utilization(self.magic.device))))
 
-    def log_hessian(self, t: int, state: OptimState, grads: dict[str, Tensor]):
+    def log_hessian(self, t: int, state: OptimState, update: dict[str, Tensor]):
         """The eigenvalues, curvatures and stability threshold of the batch Hessian at step `t`"""
         log, carry, params = self.logger.log, self.carry, state.params
         X, Y, _ = self.magic.loader.get_batch(t)
-        hvp_fn = self.magic.objective.hvp_fn(params, X, Y)
+        if self.magic.compile and not isinstance(state, SecondOrderState):
+            hvp_fn = hvp_from_forward(functools.partial(self.magic.objective.forward, X=X, Y=Y), params, compile=True)
+        else:
+            hvp_fn = self.magic.objective.hvp_fn(params, X, Y)
         eigvecs = carry.setdefault("eigvecs", {})  # sign -> {name: [k, *shape]}, LOBPCG's warm start
         for sign, k in ((1, self.n_top_eigs), (-1, self.n_neg_eigs)):
             if k == 0:
@@ -345,7 +352,7 @@ class TrainLog:
             eigvals, eigvecs[sign], n_iters = hessian_eigs(chunked_hvp(hvp_fn, chunk_size=3), eigvecs[sign], sign)
             log(t, **{f"eig/{sign * (i + 1)}": eigval for i, eigval in enumerate(eigvals)}, **{f"lobpcg_iters/{sign}": torch.tensor(n_iters)})
         if self.curvature:
-            directions = {"grad": grads}
+            directions = {"grad": update}
             if "tangent" in carry:
                 directions["tangent"] = dict(zip(params, carry["tangent"]))
             if "ema" in carry:

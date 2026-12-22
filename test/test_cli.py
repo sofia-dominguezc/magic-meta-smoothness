@@ -60,9 +60,9 @@ def test_cli_end_to_end(tmp_path, float64):
     assert "tangent_norm" not in logged and "tangent_hess/Hv" not in logged  # opt-in
     assert logged["grad_hess/vHv"]["step"].tolist() == [0, 2, 4, 6, 8, 10] and logged["ema_hess/Hv"]["step"].tolist() == [2, 4, 6, 8, 10]  # no EMA at start
     assert len(logged["test_loss"]["step"]) == 4 and logged["eig/-1"]["step"].tolist() == [0, 2, 4, 6, 8, 10]  # tests at steps 0, 4, 8, 12
-    torch.testing.assert_close(logged["eig/threshold"]["value"], torch.full((6,), 2 * 1.9 / json.loads((tmp_path / "config.json").read_text())["lr"], dtype=torch.float64))  # momentum 0.9: 2 (1 + 0.9) / lr
+    torch.testing.assert_close(logged["eig/threshold"]["value"], torch.full((6,), 2 * 1.9 / 0.1 / json.loads((tmp_path / "config.json").read_text())["lr"], dtype=torch.float64))  # EMA momentum 0.9: 2 (1 + 0.9) / (1 - 0.9) / lr
     magic_metrics = torch.load(tmp_path / "magic" / "metrics.pt", weights_only=True)  # of the last magic call that computed something
-    assert set(magic_metrics) == {"f/0", "d_state/0", "d_weights/0"}  # 1 subset: scalars only
+    assert set(magic_metrics) == {"f/0", "d_state/0", "d_state/0 params", "d_state/0 buffer", "d_weights/0"}  # 1 subset: scalars only
     assert all(len(m["step"]) == 12 and m["value"].ndim == 1 for m in magic_metrics.values())  # (one per step)
     assert not (tmp_path / "retrained" / results["groups"][0]["runs"][0] / "metrics.pt").exists()  # retrained runs aren't logged
     for g in results["groups"]:
@@ -87,7 +87,7 @@ def test_start_and_randn(tmp_path, float64):
         result = runner.invoke(main, args, catch_exceptions=False)
         assert result.exit_code == 0, result.output
     final = torch.load(tmp_path / "full_model" / "final.pt", weights_only=True)
-    assert set(final) == {"step", "state", "log"} and final["step"] == 12 and set(final["state"]) == {"params", "lr", "wd", "compile", "stats"}
+    assert set(final) == {"step", "state", "log"} and final["step"] == 12 and set(final["state"]) == {"params", "lr", "wd", "compile", "stats", "saved_grads"}
     logged = torch.load(tmp_path / "full_model" / "metrics.pt", weights_only=True)
     assert "tangent_norm" in logged and logged["loss"]["step"][0] == 6 and "test_loss" not in logged
     assert logged["grad_hess/vHv"]["step"].tolist() == [6, 9] and all(torch.isfinite(logged[f"{v}_hess/{k}"]["value"]).all() for v in ("grad", "tangent", "ema") for k in ("Hv", "vHv"))
@@ -118,7 +118,7 @@ def test_sharpness(tmp_path, float64):
         result = runner.invoke(main, args, catch_exceptions=False)
         assert result.exit_code == 0, result.output
     final = torch.load(tmp_path / "full_model" / "final.pt", weights_only=True)["state"]
-    assert set(final) == {"params", "lr", "wd", "compile", "eigvec", "stats"} and torch.isfinite(final["stats"]["eig/1"])
+    assert set(final) == {"params", "lr", "wd", "compile", "eigvec", "stats", "saved_grads"} and torch.isfinite(final["stats"]["eig/1"])
     lin = torch.load(tmp_path / "magic" / "5_examples_0" / "linearization.pt", weights_only=True)
     assert torch.isfinite(lin["d_weights"]).all() and (lin["d_weights"] != 0).any()
     full_metrics = torch.load(tmp_path / "full_model" / "metrics.pt", weights_only=True)
@@ -170,7 +170,7 @@ def test_centralflow(tmp_path, float64):
         result = runner.invoke(main, args, catch_exceptions=False)
         assert result.exit_code == 0, result.output
     final = torch.load(tmp_path / "full_model" / "final.pt", weights_only=True)["state"]
-    assert set(final) == {"params", "lr", "wd", "eigvecs", "curvatures", "curvature_grads", "stats", "compile"}
+    assert set(final) == {"params", "lr", "wd", "eigvecs", "curvatures", "curvature_grads", "stats", "compile", "saved_grads"}
     assert all(v.shape == (2, *final["params"][k].shape) for k, v in final["eigvecs"].items())  # n_critical 1 + 1
     logged = torch.load(tmp_path / "full_model" / "metrics.pt", weights_only=True)
     n_substeps = 3 * CentralFlowState.SUBSTEPS
@@ -197,7 +197,7 @@ def test_newton(tmp_path, float64):
         result = runner.invoke(main, args, catch_exceptions=False)
         assert result.exit_code == 0, result.output
     final = torch.load(tmp_path / "full_model" / "final.pt", weights_only=True)["state"]
-    assert set(final) == {"params", "lr", "wd", "compile", "damping", "rtol", "newton", "eigvec", "stats"}
+    assert set(final) == {"params", "lr", "wd", "compile", "damping", "rtol", "newton", "eigvec", "stats", "saved_grads"}
     assert final["damping"] == 0.1 and 0 < final["stats"]["newton_iters"] < 100 and torch.isfinite(final["stats"]["residual"])  # converged
     lin = torch.load(tmp_path / "magic" / "5_examples_0" / "linearization.pt", weights_only=True)
     assert torch.isfinite(lin["d_weights"]).all() and (lin["d_weights"] != 0).any()

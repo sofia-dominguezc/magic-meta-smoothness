@@ -9,8 +9,9 @@ from src.objective import cross_entropy, Objective
 from src.lobpcg import hessian_eigs
 from src.magic import Magic, TrainLog
 from src.models import MLP, Linear, ResNet, SimpleCNN, ViT
-from src.optimizers import AdamState, LRSchedule, SGDMomentumState, SGDState, StaggeredFlowState
-from src.second_order import CentralFlowState, NewtonState, SharpnessState
+from src.optimizers import AdamState, FastFlowState, LRSchedule, MomentumState, PointsState, SGDState, StaggeredFlowState
+from src.second_order import CentralFlowState, NewtonState, SecondOrderState, SharpnessState
+from src.vectors import closest_rotation
 from src.logging import Logger, l2_norm
 
 
@@ -23,11 +24,13 @@ def setup(optimizer: str, **kwargs):
     if optimizer == "sgd":
         state = SGDState(params=params, lr=LRSchedule(0.1), wd=0.01)
     elif optimizer == "momentum":
-        state = SGDMomentumState(params=params, lr=LRSchedule(0.1), wd=0.01)
+        state = MomentumState(params=params, lr=LRSchedule(0.1), wd=0.01)
     elif optimizer == "sharpness":
         state = SharpnessState(params=params, lr=LRSchedule(1.0), wd=0.01)
     elif optimizer == "staggeredflow":
         state = StaggeredFlowState(params=params, lr=LRSchedule(1.0), wd=0.01)
+    elif optimizer == "fastflow":
+        state = FastFlowState(params=params, lr=LRSchedule(1.0), wd=0.01)
     elif optimizer == "centralflow":  # 4 warm-start vectors: several critical eigenvalues found at the first step (not one per step)
         eigvecs = {k: torch.randn(4, *p.shape, generator=torch.Generator().manual_seed(0), dtype=p.dtype) for k, p in params.items()}
         state = CentralFlowState(params=params, lr=LRSchedule(1.0), wd=0.01, eigvecs=eigvecs)
@@ -55,6 +58,14 @@ def weighted_loss(magic, X, Y):
     return forward_fn
 
 
+def unrolled_step(state, t, forward_fn, weights):
+    """The state after step `t` by plain autograd, the loss graph kept: the reference of the step's differentiable functions"""
+    grads_at = lambda point: torch.autograd.grad(forward_fn(point, weights)[0], point, create_graph=True)
+    if isinstance(state, PointsState):
+        return state._points_update(t, [grads_at(point) for point in state._points(t)])[0]
+    return state._update(t, grads_at(state.params), *[True] * isinstance(state, SecondOrderState))[0]
+
+
 @pytest.mark.parametrize("passes", [1, 2, 3])
 @pytest.mark.parametrize("n_steps", [1, 4, 11, 27])  # n_steps^(1/passes) exact, and not (uneven last chunk)
 def test_replay_reconstructs_training(n_steps, passes):
@@ -67,40 +78,28 @@ def test_replay_reconstructs_training(n_steps, passes):
             assert torch.equal(x, y)
 
 
-def test_vmapped_points_match_one_at_a_time(float64, monkeypatch):
-    """`VMAPPED` changes neither the trained state nor MAGIC's df/dw"""
-    magic, _, test_loader, state = setup("staggeredflow")
-    eval_sets = [test_loader.dataset.examples(torch.arange(10))]
-    results = []
-    for vmapped in (False, True):
-        monkeypatch.setattr(type(state), "VMAPPED", vmapped)
-        results.append((magic.train(state, n_steps=5, pbar=False), backprop(magic, state, 5, eval_sets)[1]))
-    finals, d_weights = zip(*results)
-    for one_at_a_time, vmapped in zip(*finals):
-        torch.testing.assert_close(one_at_a_time, vmapped)
-    torch.testing.assert_close(*d_weights)
-
-
-@pytest.mark.parametrize("optimizer", ["sgd", "momentum", "adam", "sharpness", "staggeredflow"])
-def test_magic_matches_autograd_through_training(optimizer, float64):
+@pytest.mark.parametrize("optimizer", ["sgd", "momentum", "adam", "sharpness", "staggeredflow", "fastflow"])
+def test_magic_matches_autograd_through_training(optimizer, float64, monkeypatch):
     """MAGIC's df/dw must equal autograd through the whole unrolled training (for the sharpness step: through the
     Rayleigh quotient of the detached eigenvector, the same expression)."""
     magic, train_ds, test_loader, state = setup(optimizer)
     n_steps, eval_sets = 11, [torch.arange(10), torch.arange(20, 50)]
-    if optimizer == "staggeredflow":  # above the edge: the oscillation is on for some steps
+    monkeypatch.setattr(FastFlowState, "EIG_ENTRY", 0.4)  # (the eigvecs join early)
+    if optimizer in ("staggeredflow", "fastflow"):  # above the edge: the oscillation is on for some steps
         X, Y, _ = magic.loader.get_batch(0)
         sharpness = hessian_eigs(magic.objective.hvp_fn(state.params, X, Y), {k: u[0] for k, u in state.eigvecs.items()}, batched=False, rtol=1e-8)[0]
         state = replace(state, lr=LRSchedule(2.5 / sharpness.item()))
         states = [s for _, s, *_ in magic.train.trace(state, n_steps=n_steps, pbar=False)]
         oscillation = [s.stats["oscillation/1"].item() for s in states[1:]]
-        assert max(oscillation) > 1e-2 and min(oscillation) == 0, oscillation
+        assert max(oscillation) > 1e-2 and (optimizer == "fastflow" or min(oscillation) == 0), oscillation
+        assert optimizer != "fastflow" or states[-1].n_eigs > 1  # the covariance turns on the eigvecs
     outputs, d_weights = backprop(magic, state, n_steps, [test_loader.dataset.examples(idx) for idx in eval_sets])
 
     w = torch.ones(len(train_ds), requires_grad=True)
     s = state.apply(lambda t: t.clone().requires_grad_())
     for t in range(n_steps):
         X, Y, idx = magic.loader.get_batch(t)
-        s = s.step(t, weighted_loss(magic, X, Y), w[idx], create_graph=True)[0]
+        s = unrolled_step(s, t, weighted_loss(magic, X, Y), w[idx])
     for k, idx in enumerate(eval_sets):
         X, Y = test_loader.dataset.examples(idx)
         f = cross_entropy(functional_call(magic.objective.model, s.params, (X,)), Y).mean()
@@ -132,19 +131,56 @@ def test_centralflow_magic_matches_finite_differences(float64, monkeypatch):
     torch.testing.assert_close(d_weights @ direction, finite_diff, rtol=1e-4, atol=0)
 
 
-def test_centralflow_stateful_step_matches_func(float64, monkeypatch):
-    """A central flow step with the third derivatives by stateful autograd gives the state of the torch.func one."""
+def test_fastflow_magic_matches_finite_differences(float64, monkeypatch):
+    """MAGIC through fast flow steps with turning axes (the eigendecomposition of the covariance, the closest rotation onto
+    the next eigvecs) against a central finite difference of the training in the example weights."""
+    monkeypatch.setattr(FastFlowState, "EIG_ENTRY", 0.4)  # (the eigvecs join early)
+    magic, train_ds, test_loader, state = setup("fastflow")
+    X, Y, _ = magic.loader.get_batch(0)
+    sharpness = hessian_eigs(magic.objective.hvp_fn(state.params, X, Y), {k: u[0] for k, u in state.eigvecs.items()}, batched=False, rtol=1e-8)[0]
+    state = replace(state, lr=LRSchedule(2.5 / sharpness.item()))
+    n_steps, eval_sets = 8, [test_loader.dataset.examples(idx) for idx in (torch.arange(10), torch.arange(20, 50))]
+    final = magic.train(state, n_steps=n_steps, pbar=False)
+    assert final.n_eigs == 3 and final.stats["oscillation/2"] > 0  # two oscillating axes and the spare
+    _, d_weights = magic.backprop(state, final.cotangent(magic.objective.eval_grads(final.params, eval_sets)[1]), n_steps=n_steps)
+
+    direction, eps = torch.randn(len(train_ds), generator=torch.Generator().manual_seed(0)), 1e-5
+    finals = [magic.train(state, n_steps=n_steps, weights=1 + sign * eps * direction, pbar=False) for sign in (1, -1)]
+    finite_diff = torch.stack([magic.objective.forward(finals[0].params, *e)[0] - magic.objective.forward(finals[1].params, *e)[0] for e in eval_sets]) / (2 * eps)
+    torch.testing.assert_close(d_weights @ direction, finite_diff, rtol=1e-6, atol=0)
+
+
+def test_closest_rotation_at_equal_singular_values(float64):
+    """The closest rotation and its derivative at an orthogonal matrix (all singular values 1), where the svd's backward is not finite."""
+    orthogonal = torch.linalg.qr(torch.randn(4, 4, generator=torch.Generator().manual_seed(0)))[0]
+    torch.testing.assert_close(closest_rotation(orthogonal), orthogonal)
+    stretched = orthogonal @ torch.diag(torch.tensor([0.5, 0.9, 1.0, 1.0]))  # (and two equal ones)
+    left, _, right = torch.linalg.svd(stretched)
+    torch.testing.assert_close(closest_rotation(stretched), left @ right)
+    for matrix in (orthogonal, stretched):
+        assert torch.autograd.gradcheck(closest_rotation, matrix.clone().requires_grad_(), eps=1e-7, atol=1e-5)
+
+
+def test_centralflow_curvatures_match_autograd(float64):
+    """The pair curvatures of a central flow step and their gradients (torch.func) are those by autograd through the gradients' graph."""
     magic, _, _, state = setup("centralflow")
     X, Y, _ = magic.loader.get_batch(0)
-    sharpness = hessian_eigs(magic.objective.hvp_fn(state.params, X, Y), state.eigvecs, rtol=1e-8)[0][0]
-    state = replace(state, lr=LRSchedule(6 / sharpness.item())).apply(lambda p: p.detach().requires_grad_())
-    forward_fn, weights = lambda p, w: magic.objective.forward(p, X, Y, w), torch.ones(len(X))
-    func = state.step(0, forward_fn, weights)[0]
-    monkeypatch.setattr(CentralFlowState, "STATEFUL", True)
-    stateful = state.step(0, forward_fn, weights)[0]
-    assert int(func.stats["n_critical"]) >= 3
-    for name in ("params", "curvatures", "curvature_grads"):
-        torch.testing.assert_close(getattr(func, name), getattr(stateful, name), rtol=1e-10, atol=1e-12)
+    hvp_fn = magic.objective.hvp_fn(state.params, X, Y)
+    sharpness = hessian_eigs(hvp_fn, state.eigvecs, rtol=1e-8)[0][0]
+    state = replace(state, lr=LRSchedule(6 / sharpness.item()))
+    stepped = state.step(0, lambda p, w: magic.objective.forward(p, X, Y, w), torch.ones(len(X)))[0]
+    n, critical = stepped.n_critical, stepped.critical
+    assert n >= 3
+    params = {k: p.detach().requires_grad_() for k, p in state.params.items()}
+    grads = torch.autograd.grad(magic.objective.forward(params, X, Y)[0], params, create_graph=True)
+    for i in range(n):
+        for j in range(n):
+            H_v = torch.autograd.grad(sum((grads[k] * critical[k][j]).sum() for k in grads), params, create_graph=True)
+            curvature = sum((critical[k][i] * H_v[k]).sum() for k in H_v)
+            curvature_grad = torch.autograd.grad(curvature, params, retain_graph=True)
+            torch.testing.assert_close(stepped.curvatures["curvatures"][i, j], curvature.detach(), rtol=1e-10, atol=1e-12)
+            for k, expected in curvature_grad.items():
+                torch.testing.assert_close(stepped.curvature_grads[k][i, j], expected, rtol=1e-10, atol=1e-12)
 
 
 @pytest.mark.parametrize("optimizer", ["momentum", "adam"])
@@ -164,7 +200,7 @@ def test_lr_schedule(optimizer, float64):
     s = state.apply(lambda t: t.clone().requires_grad_())
     for t in range(n_steps):
         X, Y, idx = magic.loader.get_batch(t)
-        s = s.step(t, weighted_loss(magic, X, Y), w[idx], create_graph=True)[0]
+        s = unrolled_step(s, t, weighted_loss(magic, X, Y), w[idx])
     for a, b in zip(final, s):
         torch.testing.assert_close(a, b.detach())
     X, Y = test_loader.dataset.examples(torch.arange(10))
@@ -172,18 +208,19 @@ def test_lr_schedule(optimizer, float64):
     torch.testing.assert_close(d_weights[0], torch.autograd.grad(f, w)[0])
 
 
-def test_train_yields_grads(float64):
-    """`train.trace` yields (t, s_t, g_t, scalars_t) with g_t the gradient of batch t at s_t (None at the end), all detached."""
+def test_train_yields_update(float64):
+    """`train.trace` yields (t, s_t, u_t, scalars_t) with u_t the update of step t: for SGD the gradient of batch t at s_t + wd * params
+    (None at the end), all detached."""
     magic, _, _, state = setup("sgd")
-    for t, s, grads, scalars in magic.train.trace(state, n_steps=2):
+    for t, s, update, scalars in magic.train.trace(state, n_steps=2):
         assert not any(p.requires_grad for p in s.params.values())
-        if grads is None:
+        if update is None:
             assert t == 2 and not scalars
             continue
         X, Y, _ = magic.loader.get_batch(t)
         params = {k: p.clone().requires_grad_() for k, p in s.params.items()}
-        expected = torch.autograd.grad(cross_entropy(functional_call(magic.objective.model, params, (X,)), Y).mean(), params)
-        torch.testing.assert_close(grads, expected)
+        grads = torch.autograd.grad(cross_entropy(functional_call(magic.objective.model, params, (X,)), Y).mean(), params)
+        torch.testing.assert_close(update, {k: g + state.wd * s.params[k] for k, g in grads.items()})
 
 
 @pytest.mark.parametrize("optimizer", ["sgd", "momentum", "adam"])  # (not the second-order steps: duals through LOBPCG / MINRES are slow)
@@ -305,13 +342,16 @@ def test_dataset_take():
 
 
 def test_momentum_matches_torch_optim():
+    """`MomentumState` is torch's SGD with dampening = momentum, from a zero buffer."""
     params = {"a": torch.randn(5), "b": torch.randn(3, 2)}
-    state = SGDMomentumState(params=params, lr=LRSchedule(0.1), wd=0.01)
+    state = MomentumState(params=params, lr=LRSchedule(0.1), wd=0.01)
     torch_params = [p.clone().requires_grad_() for p in params.values()]
-    opt = torch.optim.SGD(torch_params, lr=0.1, weight_decay=0.01, momentum=0.9)
+    opt = torch.optim.SGD(torch_params, lr=0.1, weight_decay=0.01, momentum=0.9, dampening=0.9)  # an EMA from the second step
+    for buffer, p in zip(state.buffer.values(), torch_params):
+        opt.state[p]["momentum_buffer"] = buffer.clone()  # (torch starts it at the first gradient)
     for t in range(3):
         grads = {k: torch.randn_like(p) for k, p in params.items()}
-        state = state._update(t, grads)
+        state = state._update(t, grads)[0]
         for p, g in zip(torch_params, grads.values()):
             p.grad = g
         opt.step()
@@ -328,7 +368,7 @@ def test_adam_matches_torch_optim(monkeypatch):
     opt = torch.optim.Adam(groups, weight_decay=0.01, betas=(0.8, 0.99))
     for t in range(3):
         grads = {k: torch.randn_like(p) for k, p in params.items()}
-        state = state._update(t, grads)
+        state = state._update(t, grads)[0]
         for p, g in zip(torch_params, grads.values()):
             p.grad = g
         opt.step()

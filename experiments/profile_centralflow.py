@@ -35,8 +35,8 @@ from main import Experiment
 from src.lobpcg import hessian_eigs
 from src.objective import hvp_from_forward, hvp_from_grads
 from src.magic import Magic
-from src.optimizers import LRSchedule
-from src.second_order import COMPILED, CentralFlowState, Loss, chunked_hvp, curvature_grad, curvature_grad_vjp
+from src.optimizers import LRSchedule, backward
+from src.second_order import COMPILED, CentralFlowState, Loss, PairCurvatures, TopEigvecs, chunked_hvp, curvature_grad, curvature_grad_vjp
 
 GB = 2**30
 
@@ -159,11 +159,9 @@ def unit_costs(magic: Magic, X: Tensor, Y: Tensor, params: dict[str, Tensor], me
         attempt("curvature backward", lambda: torch.autograd.grad(list(H_u.values()), params, others, retain_graph=True, is_grads_batched=True), 3, n=n)
     del H_u
 
-    # a pair's curvature and its gradient by stateful autograd (STATEFUL), then by torch.func (the step, the eigenvector term) and its adjoint (the vjp)
+    # a pair's curvature and its gradient by torch.func (the step, the eigenvector term) and its adjoint (the backward)
     u, v, d_curvature_grad = (random_vectors(params, None, seed=seed) for seed in (3, 5, 4))
     loss = Loss(lambda p, w: magic.objective.forward(p, X, Y, w), {k: p.detach() for k, p in params.items()}, weights.detach())
-    stateful = type("Stateful", (CentralFlowState,), {"STATEFUL": True})(params=params, lr=LRSchedule(1.0))
-    attempt("pair, stateful", lambda: stateful._pair_curvature(loss, hvp_fn, u, v), 3)
     pair_fn, vjp_fn = (COMPILED[fn] if compile else fn for fn in (curvature_grad, curvature_grad_vjp))
     with torch.no_grad():
         attempt("pair, func: first call", lambda: pair_fn(*loss, u, v))
@@ -234,7 +232,7 @@ class Phases:
         return {name: t - prev for (_, prev), (name, t) in zip(self.marks, self.marks[1:])}
 
     def patch(self, monkeypatch: dict):
-        """Mark the end of `_top_eigs` (lobpcg), the curvatures of the step, `_flow_update` and `minres` (its start too)"""
+        """Mark the end of `TopEigvecs.forward` (lobpcg), the curvatures of the step, `_flow_update` and `minres` (its start too)"""
         def after(name: str, fn, first_only: bool = False):
             def wrapper(*args, **kwargs):
                 result = fn(*args, **kwargs)
@@ -251,18 +249,19 @@ class Phases:
                 return result
             return wrapper
 
-        originals = {name: getattr(CentralFlowState, name) for name in ("_top_eigs", "_pair_curvatures", "_flow_update")}
-        monkeypatch["CentralFlowState"] = originals
+        monkeypatch["forwards"] = {TopEigvecs: TopEigvecs.forward, PairCurvatures: PairCurvatures.forward}
+        monkeypatch["flow_update"] = CentralFlowState._flow_update
         monkeypatch["minres"] = second_order.minres
-        CentralFlowState._top_eigs = after("lobpcg", originals["_top_eigs"])
-        CentralFlowState._pair_curvatures = after("curvatures", originals["_pair_curvatures"])
-        CentralFlowState._flow_update = after("flow update", originals["_flow_update"])
+        TopEigvecs.forward = staticmethod(after("lobpcg", TopEigvecs.forward))
+        PairCurvatures.forward = staticmethod(after("curvatures", PairCurvatures.forward))
+        CentralFlowState._flow_update = after("flow update", CentralFlowState._flow_update)
         second_order.minres = before_and_after("minres", second_order.minres)
 
     @staticmethod
     def unpatch(monkeypatch: dict):
-        for name, fn in monkeypatch["CentralFlowState"].items():
-            setattr(CentralFlowState, name, fn)
+        for function, forward in monkeypatch["forwards"].items():
+            function.forward = staticmethod(forward)
+        CentralFlowState._flow_update = monkeypatch["flow_update"]
         second_order.minres = monkeypatch["minres"]
 
 
@@ -313,7 +312,7 @@ def step_costs(magic: Magic, X: Tensor, Y: Tensor, params: dict[str, Tensor], me
                     break
             weights = torch.ones(len(X), device=device, requires_grad=True)  # the vjp of the last step: from its state, with the next state's aux
             d_state = state.apply(lambda p: torch.randn(p.shape, generator=torch.Generator().manual_seed(0)).to(p))
-            measured(f"vjp of step {n_steps - 1}", lambda: previous.vjp(n_steps - 1, forward_fn, weights, state)(d_state) and None,
+            measured(f"vjp of step {n_steps - 1}", lambda: backward(previous.step(n_steps - 1, forward_fn, weights, known=state)[0], d_state, [*previous, weights]) and None,
                      end="eigenvector term", compiled=compiled)
             del previous, state
             if meter.cuda:

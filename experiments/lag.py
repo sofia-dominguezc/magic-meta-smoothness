@@ -24,7 +24,8 @@ from torch import Tensor
 
 from main import Experiment
 from src.logging import fig_title
-from src.optimizers import StaggeredFlowState, newton_along
+from src.optimizers import StaggeredFlowState
+from src.vectors import newton_along
 
 THRESHOLDS = {0.9: "-", 0.8: "--"}  # of `crossing.png`, with their line styles
 LAGGED = ("gradient", "newton_gradient", "oscillation_term", "update", "eigvec", "sharpness_grad")
@@ -82,24 +83,23 @@ class RecordedFlowState(StaggeredFlowState):
 
     lags: ClassVar[Lags]
 
-    def _points_update(self, t: int, point_grads: Sequence[dict[str, Tensor]]) -> Self:
-        stepped = super()._points_update(t, point_grads)
+    def _points_update(self, t: int, point_grads: Sequence[dict[str, Tensor]]) -> tuple[Self, dict[str, Tensor]]:
+        stepped, update = super()._points_update(t, point_grads)
         grads, plus_grads, minus_grads = flat(point_grads[0]), point_grads[1::2], point_grads[2::2]
-        step_size, k = self.lr(t) / self.SUBSTEPS, len(plus_grads)
+        step_size, k = self.lr(t), len(plus_grads)
         curvatures, variances = (torch.stack([stepped.stats[f"{name}/{i + 1}"] for i in range(k)]) for name in ("sharpness", "oscillation"))
         variances = variances**2
         sharpness_grads = torch.stack([(flat(plus) + flat(minus) - 2 * grads) / offset**2 for plus, minus, offset in zip(plus_grads, minus_grads, self._offsets())])
         reg_grads = {name: g + self.wd * self.params[name] for name, g in point_grads[0].items()}
-        eigvecs = [{name: u[i] for name, u in self.eigvecs.items()} for i in range(k)]
         self.lags.add(t, {
             "gradient": grads[None],
-            "newton_gradient": flat(newton_along(reg_grads, eigvecs, step_size * (curvatures + self.wd)))[None],
+            "newton_gradient": flat(newton_along(reg_grads, self.eigvecs, step_size * (curvatures + self.wd)))[None],
             "oscillation_term": (variances / 2 @ sharpness_grads)[None],
             "update": (flat(self.params) - flat(stepped.params))[None] / step_size,
             "eigvec": flat(self.eigvecs, 1),
             "sharpness_grad": sharpness_grads,
         })
-        return stepped
+        return stepped, update
 
 
 def lag(exp_dir: Path, device: str = "cpu", compile: bool = False, every: int = 60) -> dict:
