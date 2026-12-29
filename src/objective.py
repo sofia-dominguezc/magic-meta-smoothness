@@ -1,13 +1,15 @@
 """The loss as a function of the model parameters on given examples (`Objective`), its derivatives (gradients, Hessian-vector
-products), and the losses and metrics."""
+products), the losses and metrics, and the math on vectors of the parameter space (a tensor per param, `Vector`)."""
 
+import os
 from dataclasses import dataclass
-from typing import Callable, Iterable, Protocol, Sequence
+from typing import Callable, Iterable, Mapping, Protocol, Sequence
 
 import torch
 from torch import Tensor, nn
 import torch.nn.functional as F
 from torch.func import functional_call, grad, jvp, vmap
+from torch.utils._pytree import tree_map as tmap
 
 
 def allow_tf32(enabled: bool):
@@ -16,6 +18,12 @@ def allow_tf32(enabled: bool):
 
 
 allow_tf32(False)  # (cuDNN's is on by default)
+
+
+# Bit-reproducible GPU kernels (cuDNN's convolutions, cuBLAS, the rest warns if it can't), so `Magic.replay` recomputes the same states
+os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")  # (read when cuBLAS starts)
+torch.backends.cudnn.deterministic = True
+torch.use_deterministic_algorithms(True, warn_only=True)
 
 
 class LossFn(Protocol):
@@ -136,3 +144,77 @@ class Objective:
         losses = [self.forward(params, X.to(device), Y.to(device))[0] for X, Y in eval_sets]
         grads = [torch.autograd.grad(loss, params) for loss in losses]
         return torch.stack(losses).detach(), {k: torch.stack([g[k] for g in grads]) for k in params}
+
+
+Vector = dict[str, Tensor]  # a tensor per param {name: [*shape]}; "stacked": k of them {name: [k, *shape]}
+
+
+def dot(a: Mapping[str, Tensor], b: Mapping[str, Tensor]) -> Tensor:
+    """<a, b> over all the tensors"""
+    return sum((a[k] * b[k]).sum() for k in a)
+
+
+def normalized(vector: dict[str, Tensor]) -> dict[str, Tensor]:
+    norm = dot(vector, vector).sqrt()
+    return tmap(lambda v: v / norm, vector)
+
+
+def gram_schmidt(vectors: Sequence[dict[str, Tensor]]) -> list[dict[str, Tensor]]:
+    basis: list[dict[str, Tensor]] = []
+    for vector in vectors:
+        for previous in basis:
+            overlap = dot(previous, vector)
+            vector = tmap(lambda v, u: v - overlap * u, vector, previous)
+        basis.append(normalized(vector))
+    return basis
+
+
+def stack(vectors: Sequence[Vector]) -> Vector:
+    """[{name: [*shape]}] -> {name: [k, *shape]}"""
+    return tmap(lambda *v: torch.stack(v), *vectors)
+
+
+def unstack(vectors: Vector) -> list[Vector]:
+    """{name: [k, *shape]} -> [{name: [*shape]}]"""
+    return [{name: v[i] for name, v in vectors.items()} for i in range(len(next(iter(vectors.values()))))]
+
+
+def scaled(vectors: Vector, scales: Tensor) -> Vector:
+    """scales[i] * vectors[i] of the stacked vectors"""
+    return tmap(lambda v: v * scales.view(-1, *[1] * (v.ndim - 1)), vectors)
+
+
+def gram(a: dict[str, Tensor], b: dict[str, Tensor]) -> Tensor:
+    """<a_i, b_j> of the stacked vectors [ka, *shape], [kb, *shape] -> [ka, kb]"""
+    return sum(a[name].flatten(1) @ b[name].flatten(1).T for name in a)
+
+
+def dots(a: dict[str, Tensor], b: dict[str, Tensor]) -> Tensor:
+    """<a_i, b_i> of the stacked vectors [k, *shape] (`b` may be one vector) -> [k]"""
+    return sum((a[name] * b[name]).flatten(1).sum(1) for name in a)
+
+
+def pair_differences(point_grads: Sequence[Vector]) -> tuple[Vector, Vector]:
+    """From the gradients at `p` and at each pair `p + o_i`, `p - o_i`, stacked over the pairs:
+    (H o_i = (g+ - g-) / 2, d(o_i^T H o_i)/d(params) = g+ + g- - 2 g)"""
+    grads, plus_grads, minus_grads = point_grads[0], stack(point_grads[1::2]), stack(point_grads[2::2])
+    H_offsets = tmap(lambda plus, minus: (plus - minus) / 2, plus_grads, minus_grads)
+    return H_offsets, tmap(lambda plus, minus, g: plus + minus - 2 * g, plus_grads, minus_grads, grads)
+
+
+def debiased_ema(decay: float, totals: Vector, weight: Tensor, values: Vector) -> tuple[Vector, Vector, Tensor]:
+    """EMA over the steps of each of the stacked `values` (a new row starts at zero):
+    (the debiased averages, the next `totals`, the next `weight` [k])"""
+    grown = lambda rows, k: torch.cat([rows, rows.new_zeros(k - len(rows), *rows.shape[1:])])
+    totals = tmap(lambda total, value: decay * grown(total, len(value)) + (1 - decay) * value, totals, values)
+    weight = decay * grown(weight, len(next(iter(values.values())))) + (1 - decay)
+    return scaled(totals, 1 / weight), totals, weight
+
+
+def power_iteration(H_eigvecs: Vector, joins: bool) -> Vector:
+    """The next eigvecs: Gram-Schmidt of the stacked H u_i, then of seeded noise if one more `joins`"""
+    vectors = unstack(H_eigvecs)
+    if joins:
+        generator = torch.Generator().manual_seed(len(vectors))
+        vectors.append({name: torch.randn(v.shape, generator=generator).to(v) for name, v in vectors[0].items()})
+    return stack(gram_schmidt(vectors))

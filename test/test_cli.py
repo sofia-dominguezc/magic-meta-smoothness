@@ -12,7 +12,7 @@ from experiments.evaluate import evaluate
 from experiments.flows_vs_gd import flows_vs_gd
 from experiments.tune_lr import tune_lr
 from main import Experiment, ExperimentConfig, main
-from src.second_order import CentralFlowState
+from src.central_flow import CentralFlowState
 
 @pytest.fixture(autouse=True)
 def no_rendering(monkeypatch):
@@ -105,34 +105,16 @@ def test_start_and_randn(tmp_path, float64):
     assert not (tmp_path / "evaluation" / "alpha.png").exists()  # a single (kind, alpha)
 
 
-def test_sharpness(tmp_path, float64):
-    """The sharpness optimizer (SGD with the step size 2 / top Hessian eigenvalue, a second-order step with aux state) runs
-    through train and magic."""
-    d = str(tmp_path)
-    runner = CliRunner()
-    for args in [
-        ["new", d, "--dataset", "majority", "--model", "mlp", "--width", "16", "--optimizer", "sharpness", "--lr", "1", "--n-steps", "6"],
-        ["train", d, "--eval-every", "3", "--n-test", "20", "--no-show"],
-        ["magic", d, "--n-test", "5", "--no-show"],
-    ]:
-        result = runner.invoke(main, args, catch_exceptions=False)
-        assert result.exit_code == 0, result.output
-    final = torch.load(tmp_path / "full_model" / "final.pt", weights_only=True)["state"]
-    assert set(final) == {"params", "lr", "wd", "compile", "eigvec", "stats", "saved_grads"} and torch.isfinite(final["stats"]["eig/1"])
-    lin = torch.load(tmp_path / "magic" / "5_examples_0" / "linearization.pt", weights_only=True)
-    assert torch.isfinite(lin["d_weights"]).all() and (lin["d_weights"] != 0).any()
-    full_metrics = torch.load(tmp_path / "full_model" / "metrics.pt", weights_only=True)
-    assert "eig_iters" in full_metrics and "lobpcg_iters/1" not in full_metrics  # the step's own top eigenvalue (its stats)
-    assert full_metrics["eig/1"]["step"].tolist() == list(range(6)) and torch.isfinite(full_metrics["eig/1"]["value"]).all()
-    magic_metrics = torch.load(tmp_path / "magic" / "metrics.pt", weights_only=True)
-    assert set(magic_metrics) == {"f/0", "d_state/0", "d_weights/0"}
-
-
 def test_tf32(tmp_path):
     """Only the tf32 dtype allows TF32 convolutions and matmuls."""
     for dtype in ["tf32", "fp32"]:
         Experiment(tmp_path, cfg=ExperimentConfig(dtype=dtype))
         assert torch.backends.cudnn.allow_tf32 == torch.backends.cuda.matmul.allow_tf32 == (dtype == "tf32")
+
+
+def test_deterministic():
+    """The deterministic kernels are always on."""
+    assert torch.backends.cudnn.deterministic and torch.are_deterministic_algorithms_enabled()
 
 
 def test_bf16(tmp_path):
@@ -182,32 +164,6 @@ def test_centralflow(tmp_path, float64):
     torch.testing.assert_close(logged["oscillation/1"]["value"], logged["oscillation"]["value"])  # a single critical direction
     lin = torch.load(tmp_path / "magic" / "5_examples_0" / "linearization.pt", weights_only=True)
     assert torch.isfinite(lin["d_weights"]).all() and (lin["d_weights"] != 0).any()
-
-
-def test_newton(tmp_path, float64):
-    """The newton optimizer (damped Newton by MINRES: a second-order step with aux state and an implicit backward) runs
-    through train and magic."""
-    d = str(tmp_path)
-    runner = CliRunner()
-    for args in [
-        ["new", d, "--dataset", "majority", "--model", "mlp", "--width", "16", "--optimizer", "newton", "--lr", "1", "--n-steps", "6"],
-        ["train", d, "--num-top-eigs", "1", "--eig-every", "2", "--eval-every", "3", "--n-test", "20", "--no-show"],
-        ["magic", d, "--n-test", "5", "--no-show"],
-    ]:
-        result = runner.invoke(main, args, catch_exceptions=False)
-        assert result.exit_code == 0, result.output
-    final = torch.load(tmp_path / "full_model" / "final.pt", weights_only=True)["state"]
-    assert set(final) == {"params", "lr", "wd", "compile", "damping", "rtol", "newton", "eigvec", "stats", "saved_grads"}
-    assert final["damping"] == 0.1 and 0 < final["stats"]["newton_iters"] < 100 and torch.isfinite(final["stats"]["residual"])  # converged
-    lin = torch.load(tmp_path / "magic" / "5_examples_0" / "linearization.pt", weights_only=True)
-    assert torch.isfinite(lin["d_weights"]).all() and (lin["d_weights"] != 0).any()
-    logged = torch.load(tmp_path / "full_model" / "metrics.pt", weights_only=True)
-    assert {"newton_iters", "eig_iters", "residual"} <= set(logged) and torch.isfinite(logged["eig/1"]["value"]).all()
-    assert logged["eig/1"]["step"].tolist() == [0, 2, 4] and logged["eig/-1"]["step"].tolist() == list(range(6))  # LOBPCG; the step's own min eig (its stats)
-    shift = (-2 * logged["eig/-1"]["value"]).clamp_min(0) + 0.1  # of each step: the next one's step size is lr / shift (lr 1, damping 0.1)
-    torch.testing.assert_close(logged["eig/threshold"]["value"][1:], 2 * shift[[1, 3]])
-    magic_metrics = torch.load(tmp_path / "magic" / "metrics.pt", weights_only=True)
-    assert set(magic_metrics) == {"f/0", "d_state/0", "d_weights/0"}
 
 
 def test_d_weights_of_perturbed_steps(tmp_path, float64):
@@ -293,13 +249,13 @@ def test_checkpoints_and_resume(tmp_path, monkeypatch, float64):
 
 
 def test_flows_vs_gd(tmp_path, float64):
-    """GD, the central flow and the Staggered Flow side by side; --no-cf / --no-sf drop a flow"""
+    """GD, the central flow and the Fast Flow side by side; --no-cf / --no-ff drop a flow"""
     result = CliRunner().invoke(main, ["new", str(tmp_path), "--dataset", "majority", "--model", "mlp", "--width", "16", "--lr", "2", "--n-steps", "3"], catch_exceptions=False)
     assert result.exit_code == 0, result.output
     metrics = flows_vs_gd(tmp_path, eig_every=1, eval_every=2, n_test=20, window=2)
-    assert {"loss/gd", "loss/cf", "loss/sf", "loss/gd_avg", "loss/cf+osc", "test_acc/sf", "distance/gd-cf", "distance/gd-sf", "travel/gd",
-            "eig/gd", "eig/cf", "eig/sf", "eig/threshold", "oscillation/cf", "oscillation/gd-cf", "oscillation/sf", "oscillation/gd-sf", "n_critical/cf"} <= set(metrics)
+    assert {"loss/gd", "loss/cf", "loss/ff", "loss/gd_avg", "loss/cf+osc", "test_acc/ff", "distance/gd-cf", "distance/gd-ff", "travel/gd",
+            "eig/gd", "eig/cf", "eig/ff", "eig/threshold", "oscillation/cf", "oscillation/gd-cf", "oscillation/ff", "oscillation/gd-ff", "n_critical/cf"} <= set(metrics)
     assert all(torch.isfinite(m["value"]).all() for m in metrics.values()) and metrics["loss/cf"]["step"].tolist() == [0, 1, 2, 3]
     assert (tmp_path / "vs_gd" / "metrics.png").exists()
     assert not any("cf" in name for name in flows_vs_gd(tmp_path, cf=False, n_test=20))
-    assert not any("sf" in name for name in flows_vs_gd(tmp_path, sf=False, n_test=20))
+    assert not any("ff" in name for name in flows_vs_gd(tmp_path, ff=False, n_test=20))

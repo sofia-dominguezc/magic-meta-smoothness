@@ -20,7 +20,7 @@ import torch
 from torch import Tensor
 
 from main import Experiment
-from src.lobpcg import hessian_eigs
+from src.solvers import hessian_eigs
 from src.logging import fig_title
 
 

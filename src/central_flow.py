@@ -1,4 +1,4 @@
-"""The optimizer states whose step uses Hessian-vector products (`SecondOrderState`): sharpness-aware, central flow and Newton steps."""
+"""The central flow (`CentralFlowState`) and the differentiable functions of its step: top eigenvectors, pair curvatures."""
 
 from dataclasses import dataclass, replace
 from typing import ClassVar, Mapping, NamedTuple, Self
@@ -8,11 +8,9 @@ from torch import Tensor
 from torch.func import grad, grad_and_value, jvp
 from torch.utils._pytree import tree_map as tmap
 
-from src.lobpcg import flatten, hessian_eigs, unflatten
-from src.objective import HVP, hvp_from_forward, hvp_from_grads
-from src.optimizers import Forward, OptimState, StepOutput, aux, random_like_params, zeros_like_params
-from src.sdcp import minres, sdcp
-from src.vectors import dot
+from src.solvers import flatten, hessian_eigs, minres, sdcp, unflatten
+from src.objective import HVP, hvp_from_forward
+from src.optimizers import Forward, OptimState, StepOutput, aux, random_like_params
 
 
 class Loss(NamedTuple):
@@ -38,7 +36,7 @@ def curvature_grad_vjp(
     forward_fn: Forward, params: dict[str, Tensor], weights: Tensor, u: dict[str, Tensor], v: dict[str, Tensor],
     d_curvature: Tensor, d_curvature_grad: dict[str, Tensor],
 ):
-    """Adjoint of u^T H v and its gradient to the params at the cotangents `d_curvature`, `d_curvature_grad`: d/d(params, weights, u, v)"""
+    """`curvature_grad` backwards: (d_curvature, d_curvature_grad) -> d(params, weights, u, v)"""
     def cotangent_product(p, w, u, v):
         value, directional = jvp(lambda q: curvature(forward_fn, q, w, u, v), (p,), (d_curvature_grad,))
         return d_curvature * value + directional
@@ -71,16 +69,6 @@ def loss_hvp(loss: Loss, compile: bool = False) -> HVP:
     return chunked_hvp(hvp_from_forward(lambda p: loss.forward_fn(p, loss.weights), loss.params, compile))
 
 
-def shifted_solve(loss: Loss, shift: Tensor, rhs: dict[str, Tensor], rtol: float, start: dict[str, Tensor] | None = None) -> tuple[dict[str, Tensor], Tensor, int]:
-    """(H + shift I)^-1 rhs by MINRES from `start`: (solution, residual, iterations)"""
-    shapes = {name: p.shape for name, p in loss.params.items()}
-    hvp_fn = loss_hvp(loss)
-    H = lambda V: flatten(hvp_fn(unflatten(V, shapes)))  # on flat columns [#params, m]
-    x0 = None if start is None else flatten(start, batched=False)
-    X, residual, n_iters = minres(H, flatten(rhs, batched=False), shift=shift, x0=x0, rtol=rtol)
-    return unflatten(X, shapes), residual, n_iters
-
-
 def symmetric(pairs: Tensor, k: int) -> Tensor:
     """[#pairs, ...] over the pairs i <= j in row order -> [k, k, ...] with [i, j] = [j, i]"""
     rows, cols = torch.triu_indices(k, k, device=pairs.device)
@@ -90,10 +78,12 @@ def symmetric(pairs: Tensor, k: int) -> Tensor:
 
 
 class TopEigvecs(torch.autograd.Function):
-    """The top eigenpairs of the Hessian of the loss `forward_fn(params, weights)[0]` by LOBPCG from `start` {name: [m, *shape]}:
-    (eigenvalues [m], iterations, the m eigenvectors per name, then the critical ones [n, *shape] per name: eigenvalue > `threshold`).
-    `known`: (eigenvalues [n], critical eigenvectors) = the critical ones, no LOBPCG. Only the critical eigenvectors are differentiable,
-    in (params, weights) and off their span (for functions of it): v^T dU/dx = [(lam - H)^-1 v] dH U, the IHVP by MINRES."""
+    """The top Hessian eigenvectors as a differentiable function of (params, weights).
+    Forward: LOBPCG from `start`. Backward: one MINRES solve of (eigenvalue - H) off the span of the critical eigenvectors.
+
+    - Returns (eigenvalues [m], iterations, the m eigenvectors per name, the critical ones [n, *shape] per name).
+    - Critical: eigenvalue > `threshold`. Only these are differentiable, and only off their span.
+    - `known` = (eigenvalues [n], critical eigenvectors): returned as they are, no LOBPCG."""
 
     @staticmethod
     def forward(ctx, forward_fn: Forward, names: tuple[str, ...], start, known, threshold: float, rtol: float, vjp_rtol: float, compile: bool, weights: Tensor, *params: Tensor):
@@ -134,9 +124,11 @@ class TopEigvecs(torch.autograd.Function):
 
 
 class PairCurvatures(torch.autograd.Function):
-    """u_i^T H u_j [k, k] of the Hessian of the loss `forward_fn(params, weights)[0]` on the vectors U {name: [k, *shape]} and their
-    gradients to the params {name: [k, k, *shape]}, one pair at a time; `known`: their values. Differentiable in (params, weights, U)
-    (fourth order)."""
+    """The curvatures u_i^T H u_j and their gradients to the params, as a differentiable function of (params, weights, U).
+    Forward: third derivatives, one pair at a time. Backward: fourth derivatives.
+
+    - U {name: [k, *shape]} -> (curvatures [k, k], gradients [k, k, *shape] per name).
+    - `known` = their values: returned as they are."""
 
     @staticmethod
     def forward(ctx, forward_fn: Forward, names: tuple[str, ...], known, compile: bool, weights: Tensor, *params_and_vectors: Tensor):
@@ -172,83 +164,15 @@ class PairCurvatures(torch.autograd.Function):
         return None, None, None, None, *d_leaves, *d_vectors.values()
 
 
-class ShiftedSolve(torch.autograd.Function):
-    """x = (H + shift I)^-1 rhs by MINRES from `start`, H the Hessian of the loss `forward_fn(params, weights)[0]`:
-    (x per name, residual, iterations). x is differentiable in (shift, weights, params, rhs), by one more solve."""
-
-    @staticmethod
-    def forward(ctx, forward_fn: Forward, names: tuple[str, ...], start, rtol: float, shift: Tensor, weights: Tensor, *params_and_rhs: Tensor):
-        params, rhs = (dict(zip(names, (x.detach() for x in half))) for half in (params_and_rhs[: len(names)], params_and_rhs[len(names) :]))
-        ctx.loss, ctx.rtol = Loss(forward_fn, params, weights.detach()), rtol
-        ctx.save_for_backward(shift)
-        x, residual, n_iters = shifted_solve(ctx.loss, shift.detach(), rhs, rtol, start)
-        ctx.solution = tmap(Tensor.detach, x)
-        n_iters = torch.full_like(residual, n_iters)
-        ctx.mark_non_differentiable(residual, n_iters)
-        return *x.values(), residual, n_iters
-
-    @staticmethod
-    def backward(ctx, *d_outputs: Tensor):
-        (shift,), loss, x = ctx.saved_tensors, ctx.loss, ctx.solution
-        adjoint, _, _ = shifted_solve(loss, shift.detach(), dict(zip(x, d_outputs)), ctx.rtol)  # dx = (H + shift)^-1 (d_rhs - dH x - d_shift x)
-        (d_params, d_weights), _ = curvature_grad(*loss, adjoint, x)
-        return None, None, None, None, -dot(adjoint, x), -d_weights, *(-d for d in d_params.values()), *adjoint.values()
-
-
 @dataclass(kw_only=True)
-class SecondOrderState(OptimState):
-    def step(self, t: int, forward_fn: Forward, weights: Tensor | None = None, known: Self | None = None) -> tuple[Self, *StepOutput]:
-        """The grads always have their graph (for the HVPs); with `known`, the HVPs too: the step is differentiable"""
-        loss, out = forward_fn(self.params, weights)
-        grads = torch.autograd.grad(loss, self.params, create_graph=True)
-        return *self._update(t, grads, known is not None), loss, out
-
-    def _update(self, t: int, grads: dict[str, Tensor], differentiable: bool = False) -> tuple[Self, dict[str, Tensor]]:
-        raise NotImplementedError
-
-    @property
-    def stability_threshold(self) -> float:
-        return 2.0
-
-
-@dataclass(kw_only=True)
-class SharpnessState(SecondOrderState):
-    """SGD with step size `lr * 2 / sharpness`.
-    Sharpness is computed with its graph, allowing backprop through a step"""
-
-    N_ITERS: ClassVar[int] = 1  # update sharpness every N_ITERS
-    MAX_SHARPNESS: ClassVar[float] = 1000.0
-    eigvec: dict[str, Tensor] = aux(random_like_params)  # top eigenvector (warm start)
-
-    def _update(self, t: int, grads: dict[str, Tensor], differentiable: bool = False) -> tuple[Self, dict[str, Tensor]]:
-        if t % self.N_ITERS == 0:
-            hvp_fn = hvp_from_grads(grads, self.params)
-            sharpness, eigvec, eig_iters = hessian_eigs(hvp_fn, self.eigvec, batched=False)
-            assert sharpness.item() <= self.MAX_SHARPNESS, "sharpness threshold exceeded"
-            if differentiable:
-                sharpness = dot(eigvec, hvp_fn(eigvec, create_graph=True))  # S = v^T H v
-        else:
-            sharpness, eig_iters, eigvec = self.stats["eig/1"], self.stats["eig_iters"], self.eigvec
-        lr = self.lr(t)
-        update = tmap(lambda p, g: 2 / sharpness * (g + self.wd * p), self.params, grads)
-        params = tmap(lambda p, u: p - lr * u, self.params, update)
-        stats = {"eig/1": sharpness.detach(), "eig_iters": torch.full_like(sharpness.detach(), eig_iters)}
-        return replace(self, params=params, eigvec=eigvec, stats=stats), update
-
-    def precond(self, t: int) -> Mapping[str, Tensor | float]:
-        """The step size with the last step's sharpness (lr before the first step)"""
-        step_size = self.lr(t) * 2 / self.stats["eig/1"] if "eig/1" in self.stats else self.lr(t)
-        return {k: step_size for k in self.params}
-
-
-@dataclass(kw_only=True)
-class CentralFlowState(SecondOrderState):
-    """Central flow of GD with learning rate `lr` (Cohen et al. 2024, arXiv:2410.24206)
+class CentralFlowState(OptimState):
+    """Central flow of GD with learning rate `lr` (Cohen et al. 2024, arXiv:2410.24206):
         params <- params - lr / SUBSTEPS * (grads + 1/2 * d<Sigma, H>/d(params))
-    Sigma = U X U^T, the covariance of GD's oscillations: U the critical eigenvectors (LOBPCG every step, warm-started from
-    `eigvecs`), X the `sdcp` solution that keeps U^T H U <= 2 / lr after the step. The gradients, the eigenvectors, the pair
-    curvatures and the SDCP solution are differentiable functions (`LossGrads`, `TopEigvecs`, `PairCurvatures`, `SDCP`): no graph of
-    the loss is kept. A step with `known` = the state it returned reuses its eigenpairs and curvatures."""
+    Sigma = U X U^T is the covariance of GD's oscillations.
+
+    - U: the critical eigenvectors (`TopEigvecs`, warm-started from `eigvecs`).
+    - X: the `sdcp` solution that keeps U^T H U <= 2 / lr after the step.
+    - `known` = the state the step returned: its eigenpairs and curvatures are reused."""
 
     N_EIGS: ClassVar[int] = 8  # at most this many critical eigenvalues
     THRESHOLD: ClassVar[float] = 1.95  # an eigenvalue is critical above THRESHOLD / lr
@@ -324,7 +248,7 @@ class CentralFlowState(SecondOrderState):
         variances = torch.linalg.eigvalsh(X.detach()).flip(0).to(eigvals)  # along each oscillation direction, largest first
         stats = {f"eig/{i + 1}": eig for i, eig in enumerate(eigvals)} | {
             "eig_iters": eig_iters, "n_critical": eigvals.new_full((), n),
-            "oscillation": variances.sum().sqrt(),  # total std (like the Staggered Flow's sigma): GD's mean loss is ~ loss + oscillation^2 / lr
+            "oscillation": variances.sum().sqrt(),  # total std : GD's mean loss is ~ loss + oscillation^2 / lr
         } | {f"oscillation/{i + 1}": variance.clamp_min(0).sqrt() for i, variance in enumerate(variances)}
         new_state = replace(
             self, params=params, eigvecs=self._warm_start(eigvecs, n), stats=stats, saved_grads=tmap(lambda g: g.detach()[None], grads),
@@ -335,40 +259,6 @@ class CentralFlowState(SecondOrderState):
     def precond(self, t: int) -> Mapping[str, Tensor | float]:
         return {k: self.lr(t) / self.SUBSTEPS for k in self.params}
 
-
-@dataclass(kw_only=True)
-class NewtonState(SecondOrderState):
-    """Damped Newton: `params <- params - lr * (H + shift I)^-1 (grads + wd * params)`,
-    `shift = max(-2 min_eig, 0) + damping` so that the IVHP is well-conditioned (`ShiftedSolve`: differentiable by one more IVHP)"""
-
-    newton: dict[str, Tensor] = aux(zeros_like_params)  # last IHVP solution (warm start)
-    eigvec: dict[str, Tensor] = aux(random_like_params)  # most negative eig (warm start)
-
-    damping: float = 0.1
-    rtol: float = 1e-4
-
-    def _shift(self, min_eig: Tensor) -> Tensor:
-        return (-2 * min_eig).clamp_min(0) + self.damping
-
-    def _update(self, t: int, grads: dict[str, Tensor], differentiable: bool = False) -> tuple[Self, dict[str, Tensor]]:
-        raise NotImplementedError  # (`step` needs the loss)
-
-    def step(self, t: int, forward_fn: Forward, weights: Tensor | None = None, known: Self | None = None) -> tuple[Self, *StepOutput]:
-        loss, out = forward_fn(self.params, weights)
-        grads = torch.autograd.grad(loss, self.params, create_graph=True)
-        hvp_fn = hvp_from_grads(grads, self.params)
-        min_eig, eigvec, eig_iters = hessian_eigs(hvp_fn, self.eigvec, sign=-1, batched=False)
-        shift = self._shift(min_eig)
-        if known is not None:  # the same value with its graph: the Rayleigh quotient of the detached eigenvector
-            shift = self._shift(dot(eigvec, hvp_fn(eigvec, create_graph=True)))
-        reg_grads = tmap(lambda g, p: g + self.wd * p, grads, self.params)
-        *newton, residual, n_iters = ShiftedSolve.apply(forward_fn, tuple(self.params), self.newton, self.rtol, shift, weights, *self.params.values(), *reg_grads.values())
-        newton = dict(zip(self.params, newton))
-        params = tmap(lambda p, x: p - self.lr(t) * x, self.params, newton)
-        stats = {"newton_iters": n_iters, "residual": residual, "eig/-1": min_eig, "eig_iters": torch.full_like(min_eig, eig_iters)}
-        return replace(self, params=params, newton=tmap(Tensor.detach, newton), eigvec=eigvec, stats=stats), newton, loss, out
-
-    def precond(self, t: int) -> Mapping[str, Tensor | float]:
-        """The step size in low curvature directions (where Newton ~ SGD)"""
-        shift = self._shift(self.stats["eig/-1"]) if "eig/-1" in self.stats else self.damping
-        return {k: self.lr(t) / shift for k in self.params}
+    @property
+    def stability_threshold(self) -> float:
+        return 2.0

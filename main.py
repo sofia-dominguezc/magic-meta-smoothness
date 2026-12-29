@@ -40,8 +40,8 @@ from src.data import DATASETS, Dataset, Images, Loader
 from src.magic import Magic, TrainLog, to_device
 from src.objective import LOSSES, Objective, allow_tf32
 from src.models import MODELS
-from src.optimizers import AdamState, FastFlowState, LRSchedule, MomentumState, OptimState, SGDState, StaggeredFlowState
-from src.second_order import CentralFlowState, NewtonState, SharpnessState
+from src.optimizers import AdamState, FastFlowState, LRSchedule, MomentumState, OptimState, SGDState
+from src.central_flow import CentralFlowState
 from src.logging import Logger, fig_title
 
 
@@ -56,8 +56,9 @@ class ExperimentConfig:
     data_seed: int = 0
     n_train: int | None = None  # train on a random subset of this many examples (seeded by data_seed; None: all)
     n_classes: int | None = None  # keep only the first this many classes of the dataset, train and test (None: all)
+    augment: bool = False  # random crop + horizontal flip of the training batches (cifar10 only), seeded by data_seed and the step
     batch_size: int = 32
-    optimizer: str = "sgd"  # sgd, momentum, adam, sharpness (SGD with the step size lr / top Hessian eigenvalue), newton, centralflow, staggeredflow or fastflow
+    optimizer: str = "sgd"  # sgd, momentum, adam, centralflow or fastflow
     lr: float | None = None
     lr_schedule: str = "constant"  # or cosine, after `warmup` linear steps (models.LRSchedule)
     warmup: int = 0
@@ -122,8 +123,8 @@ class Experiment:
 
     @property
     def smooth_plots(self) -> bool:
-        """Whether the plots EMA-smooth the lines in step time (not for the flows, which do not oscillate)"""
-        return "flow" not in self.cfg.optimizer
+        """Whether the plots EMA-smooth the lines in step time (not for a full-batch flow, which does not oscillate)"""
+        return "flow" not in self.cfg.optimizer or self.cfg.batch_size < len(self.train_ds)
 
     @property
     def steps(self) -> tuple[int, int]:
@@ -132,7 +133,7 @@ class Experiment:
 
     @cached_property
     def loader(self) -> Loader:
-        return Loader(self.train_ds, self.cfg.batch_size, seed=self.cfg.data_seed, device=self.device, repeat=self.substeps)
+        return Loader(self.train_ds, self.cfg.batch_size, seed=self.cfg.data_seed, device=self.device, repeat=self.substeps, augment=self.cfg.augment)
 
     @cached_property
     def test_loader(self) -> Loader:
@@ -154,8 +155,8 @@ class Experiment:
         schedule = LRSchedule(cfg.lr, kind=cfg.lr_schedule, warmup=cfg.warmup * self.substeps, n_steps=cfg.n_steps * self.substeps)
         params = {k: p.detach().clone() for k, p in self.model.named_parameters()}
         optimizers = {
-            "adam": AdamState, "momentum": MomentumState, "sharpness": SharpnessState,
-            "newton": NewtonState, "centralflow": CentralFlowState, "staggeredflow": StaggeredFlowState, "fastflow": FastFlowState, "sgd": SGDState,
+            "adam": AdamState, "momentum": MomentumState,
+            "centralflow": CentralFlowState, "fastflow": FastFlowState, "sgd": SGDState,
         }
         return optimizers[cfg.optimizer](params=params, lr=schedule, wd=cfg.weight_decay, **self._compile_kwargs(optimizers[cfg.optimizer]))
 
@@ -225,8 +226,9 @@ def main():
 @click.option("--data-seed", type=int, default=0, show_default=True, help="seed of the batch order (and of the --n-train subset)")
 @click.option("--n-train", type=int, default=None, help="train on a random subset of this many examples (default: all)")
 @click.option("--n-classes", type=int, default=None, help="keep only the first this many classes, train and test (default: all)")
+@click.option("--augment/--no-augment", default=False, help="random crop (4 pixels of padding) + horizontal flip of the training batches, the same at every replay of a step (cifar10 only)")
 @click.option("--batch-size", type=int, default=128, show_default=True)
-@click.option("--optimizer", type=click.Choice(["sgd", "momentum", "adam", "sharpness", "newton", "centralflow", "staggeredflow", "fastflow"]), default="sgd", show_default=True, help="sharpness: SGD with the step size lr * 2 / sharpness; centralflow: the central flow of GD with learning rate lr (logs its own top eigenvalues); staggeredflow: the central flow by finite differences of gradients on tracked eigenvectors (one power iteration per step), the first eigenvalue capped at 2 / lr, the second at 1.9 / lr, the third at 1.8 / lr and so on, one more eigenvector tracked each time the last one reaches its cap; fastflow: the same with every eigenvalue capped at 2 / lr and probes at the oscillation's scale, no solve")
+@click.option("--optimizer", type=click.Choice(["sgd", "momentum", "adam", "centralflow", "fastflow"]), default="sgd", show_default=True, help="centralflow: the central flow of GD with learning rate lr (logs its own top eigenvalues); staggeredflow: the central flow by finite differences of gradients on tracked eigenvectors (one power iteration per step), the first eigenvalue capped at 2 / lr, the second at 1.9 / lr, the third at 1.8 / lr and so on, one more eigenvector tracked each time the last one reaches its cap; fastflow: the same with every eigenvalue capped at 2 / lr and probes at the oscillation's scale, no solve")
 @click.option("--lr", type=float, default=None, help="learning rate (default: set by experiments/tune_lr.py)")
 @click.option("--lr-schedule", type=click.Choice(LR_SCHEDULES), default="constant", show_default=True, help=f"cosine: from lr to {LRSchedule.FINAL_FRACTION:g} lr at n_steps")
 @click.option("--warmup", type=int, default=0, show_default=True, help="linear warmup of the lr over this many steps")
@@ -236,6 +238,8 @@ def main():
 @click.option("--dtype", type=click.Choice(DTYPES), default="fp32", show_default=True, help="bf16: fp32 states, model forward in bfloat16; tf32: TF32 convolutions and matmuls on the GPU (fp32: exact ones)")
 def new(exp_dir: Path, **kwargs):
     cfg = ExperimentConfig(**kwargs)
+    if cfg.augment and cfg.dataset != "cifar10":
+        raise click.UsageError("--augment is only for cifar10")
     path = exp_dir / "config.json"
     if path.exists():
         raise click.UsageError(f"{path} exists")
@@ -257,7 +261,7 @@ def new(exp_dir: Path, **kwargs):
 @click.option("--curvature/--no-curvature", default=False, help="log ||Hv|| / ||v|| and v^T H v / v^T v of the batch Hessian along the gradient, the tangent (if --tangent) and params - EMA (one HVP each)")
 @click.option("--tangent/--no-tangent", default=False, help="log the norm of ds_t/ds_0 v for a random v (forward-mode AD through the training)")
 @click.option("--eval-every", type=int, default=100, show_default=True, help="log the test loss and metrics every this many steps (0: never)")
-@click.option("--n-test", type=int, default=10_000, show_default=True, help="test examples (a fresh random subset at each eval, the whole test set at the last step) the test loss is logged on (0: always the whole test set)")
+@click.option("--n-test", type=int, default=0, show_default=True, help="test examples (a fresh random subset at each eval, the whole test set at the last step) the test loss is logged on (0: always the whole test set)")
 @click.option("--ema-decay", type=float, default=0.9, show_default=True, help="also log the test loss and metrics of the EMA of the params with this decay, the direction params - EMA of --curvature (0: don't; centralflow: only with --curvature)")
 @click.option("--checkpoint-every", type=int, default=0, show_default=True, help="save the state every this many steps (0: only the final one): a killed train continues from the last one, and magic replays only between them")
 @show_option

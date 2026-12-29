@@ -30,13 +30,13 @@ import numpy as np
 import torch
 from torch import Tensor
 
-import src.second_order as second_order
+import src.central_flow as central_flow
 from main import Experiment
-from src.lobpcg import hessian_eigs
+from src.solvers import hessian_eigs
 from src.objective import hvp_from_forward, hvp_from_grads
 from src.magic import Magic
 from src.optimizers import LRSchedule, backward
-from src.second_order import COMPILED, CentralFlowState, Loss, PairCurvatures, TopEigvecs, chunked_hvp, curvature_grad, curvature_grad_vjp
+from src.central_flow import COMPILED, CentralFlowState, Loss, PairCurvatures, TopEigvecs, chunked_hvp, curvature_grad, curvature_grad_vjp
 
 GB = 2**30
 
@@ -251,18 +251,18 @@ class Phases:
 
         monkeypatch["forwards"] = {TopEigvecs: TopEigvecs.forward, PairCurvatures: PairCurvatures.forward}
         monkeypatch["flow_update"] = CentralFlowState._flow_update
-        monkeypatch["minres"] = second_order.minres
+        monkeypatch["minres"] = central_flow.minres
         TopEigvecs.forward = staticmethod(after("lobpcg", TopEigvecs.forward))
         PairCurvatures.forward = staticmethod(after("curvatures", PairCurvatures.forward))
         CentralFlowState._flow_update = after("flow update", CentralFlowState._flow_update)
-        second_order.minres = before_and_after("minres", second_order.minres)
+        central_flow.minres = before_and_after("minres", central_flow.minres)
 
     @staticmethod
     def unpatch(monkeypatch: dict):
         for function, forward in monkeypatch["forwards"].items():
             function.forward = staticmethod(forward)
         CentralFlowState._flow_update = monkeypatch["flow_update"]
-        second_order.minres = monkeypatch["minres"]
+        central_flow.minres = monkeypatch["minres"]
 
 
 

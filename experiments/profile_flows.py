@@ -1,6 +1,6 @@
 """
-Seconds per optimizer step of GD, the Staggered Flow and the central flow on an experiment's model, lr and full batch,
-as a function of the number of eigenvalues k (Staggered Flow: k tracked eigvecs; the central flow: k eigenvalues treated as critical whatever
+Seconds per optimizer step of GD, the Fast Flow and the central flow on an experiment's model, lr and full batch,
+as a function of the number of eigenvalues k (Fast Flow: k tracked eigvecs; the central flow: k eigenvalues treated as critical whatever
 their value, k = 0: a gradient flow step), with the eigensolver's share. Everything compiled, as in training (`Magic.train`);
 the time of a step is the fastest of --steps steps after the first one (which compiles). Into DIR/profile/flows_TAG.{json,md,png};
 TAG defaults to the GPU name (+ _ITERiter with --eig-iters ITER: LOBPCG capped at that many iterations, as warm-started in a run).
@@ -20,18 +20,18 @@ import matplotlib.pyplot as plt
 import torch
 from torch import Tensor
 
-import src.lobpcg as lobpcg
+import src.solvers as solvers
 from main import Experiment
 from src.data import Loader
-from src.lobpcg import hessian_eigs
+from src.solvers import hessian_eigs
 from src.magic import Magic
-from src.optimizers import LRSchedule, SGDState, StaggeredFlowState
+from src.optimizers import LRSchedule, SGDState, FastFlowState
 from src.objective import hvp_from_forward
-from src.second_order import CentralFlowState, chunked_hvp
+from src.central_flow import CentralFlowState, chunked_hvp
 
 GB = 2**30
-OPTIMIZERS = {"gd": SGDState, "staggeredflow": StaggeredFlowState, "centralflow": CentralFlowState}
-COLORS = {"gd": "#9a9a9a", "staggeredflow": "#1baf7a", "centralflow": "#eb6834"}
+OPTIMIZERS = {"gd": SGDState, "fastflow": FastFlowState, "centralflow": CentralFlowState}
+COLORS = {"gd": "#9a9a9a", "fastflow": "#1baf7a", "centralflow": "#eb6834"}
 
 
 class EigTimer:
@@ -89,7 +89,7 @@ def time_steps(magic: Magic, state, n_steps: int, cuda: bool, k: int | None) -> 
 def profile_flows(exp_dir: Path, tag: str | None, ks: str, steps: int, eig_iters: int | None, n_train: int | None, device: str, compile: bool) -> int:
     torch._dynamo.config.recompile_limit = 64
     if eig_iters is not None:
-        lobpcg.torch_lobpcg = partial(lobpcg.torch_lobpcg, max_iter=eig_iters)  # (`hessian_eigs` looks it up at each call)
+        solvers.torch_lobpcg = partial(solvers.torch_lobpcg, max_iter=eig_iters)  # (`hessian_eigs` looks it up at each call)
     cuda = device.startswith("cuda")
     exp = Experiment(exp_dir, device, compile)
     cfg = exp.cfg
@@ -123,11 +123,12 @@ def profile_flows(exp_dir: Path, tag: str | None, ks: str, steps: int, eig_iters
     out_of_memory = False
     for name, cls in OPTIMIZERS.items():
         for k in k_list:
-            if (name == "gd" and k > 0) or (name == "staggeredflow" and k == 0):
+            if (name == "gd" and k > 0) or (name == "fastflow" and k == 0):
                 continue
             fresh = {n: p.clone() for n, p in params.items()}
-            if name == "staggeredflow":
-                state = cls(params=fresh, lr=lr, wd=cfg.weight_decay, eigvecs={n: v[:k].clone() for n, v in eigvecs.items()})
+            if name == "fastflow":
+                factor = 1e-3 * torch.eye(k - 1).to(next(iter(fresh.values())))  # (k - 1 critical probes and the spare)
+                state = cls(params=fresh, lr=lr, wd=cfg.weight_decay, eigvecs={n: v[:k].clone() for n, v in eigvecs.items()}, factor={"factor": factor})
             elif name == "gd":
                 state = cls(params=fresh, lr=lr, wd=cfg.weight_decay)
             else:
@@ -179,7 +180,7 @@ def write_report(results: dict, base: Path):
             ax.bar(x, r["eig_seconds"], width, color=COLORS[name], alpha=0.45, edgecolor="white", lw=0.5)
             ax.bar(x, rest, width, bottom=r["eig_seconds"], color=COLORS[name], edgecolor="white", lw=0.5, label=name if r["k"] == min(rr["k"] for rr in rows if rr["optimizer"] == name) else None)
             ax.text(x, r["seconds"], f"{r['seconds']:.2f}", ha="center", va="bottom", fontsize=7)
-    ax.set_xlabel("k (eigenvalues: tracked by the Staggered Flow, treated as critical by the central flow)")
+    ax.set_xlabel("k (eigenvalues: tracked by the Fast Flow, treated as critical by the central flow)")
     ax.set_ylabel("seconds per optimizer step")
     ax.set_xticks(sorted({r["k"] for r in rows}))
     ax.set_title(f"{results['gpu']}, {results['model']} width {results['width']}, batch {results['B']}" + ("" if results["compile"] else ", eager")

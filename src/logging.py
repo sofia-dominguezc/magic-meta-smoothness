@@ -14,8 +14,8 @@ from torch import Tensor
 
 EMA_HALF_LIFE = 10  # steps, for the smoothing of the plots (whatever the logging interval)
 LOG_PANELS = ("d_state", "d_weights", "param_norm", "grad_norm", "tangent_norm")  # panels in log scale
-Y_LIMITS = {"eig_residual": (0, 0.2)}  # fixed y range of a panel
-EIG_STATS = ("eig_iters", "newton_iters", "residual", "n_critical", "oscillation")  # a second-order step's stats, eig-related
+Y_LIMITS = {"eig_residual": (0, 0.5)}  # fixed y range of a panel
+EIG_STATS = ("eig_iters", "n_critical", "oscillation")  # a second-order step's stats, eig-related
 
 
 def l2_norm(tensors: Iterable[Tensor]) -> Tensor:

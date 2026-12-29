@@ -31,8 +31,8 @@ from experiments.evaluate import agreement_metrics
 from main import Experiment
 from src.logging import fig_title
 from src.magic import Stepper, TaylorMode, to_device
-from src.optimizers import OptimState, PointsState
-from src.second_order import SecondOrderState
+from src.optimizers import FastFlowState, OptimState
+from src.central_flow import CentralFlowState
 
 
 def train_saving(exp: Experiment, out_dir: Path, weights: Tensor, stepper: Stepper, steps: list[int]):
@@ -86,7 +86,7 @@ def taylor(
     start, n_steps = exp.steps
     last = start + n_steps
     step = last if step is None else step
-    if isinstance(exp.init_state, (SecondOrderState, PointsState)):
+    if isinstance(exp.init_state, (CentralFlowState, FastFlowState)):
         raise click.UsageError(f"no Taylor expansion of {exp.cfg.optimizer}")
     if not start < step <= last:
         raise click.UsageError(f"--step {step} is not in ({start}, {last}]")

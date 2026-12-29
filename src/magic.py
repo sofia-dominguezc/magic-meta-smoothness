@@ -12,11 +12,11 @@ from polytensors import PolyTensor
 from torch import Tensor
 
 from src.data import Loader
-from src.lobpcg import hessian_eigs
+from src.solvers import hessian_eigs
 from src.logging import Logger, l2_norm
 from src.objective import Objective, hvp_from_forward, metrics
 from src.optimizers import OptimState, backward
-from src.second_order import SecondOrderState, chunked_hvp
+from src.central_flow import CentralFlowState, chunked_hvp
 
 
 class traceable[**P, Y, R]:
@@ -144,13 +144,13 @@ class Magic:
         Yields (t, state_t, update_t = the step's direction, metrics_t = the step's loss, mean metrics and stats)
         """
         state = init_state.apply(lambda t: t.to(self.device, non_blocking=True, copy=True))
-        second_order = isinstance(state, SecondOrderState)
-        if weights is None and second_order:  # to avoid CentralFlow re-compilations
+        central_flow = isinstance(state, CentralFlowState)
+        if weights is None and central_flow:  # to avoid CentralFlow re-compilations
             weights = torch.ones(len(self.loader.dataset), dtype=next(iter(state.params.values())).dtype)
         if weights is not None:
             weights = weights.to(self.device, non_blocking=True)
         forward_fn = self.objective.forward
-        if self.compile and not second_order:
+        if self.compile and not central_flow:
             forward_fn = torch.compile(forward_fn)
 
         for t in tqdm(range(start, start + n_steps), disable=not pbar, desc="train"):
@@ -160,7 +160,9 @@ class Magic:
             with stepper.attach(state) as state:  # compute forward-mode derivatives
                 for p in state.params.values():
                     p.requires_grad_()
-                next_state, update, loss, out = state.step(t, forward_step, None if weights is None else weights[idx])
+                next_state, update, loss, out = state.step(
+                    t, forward_step, None if weights is None else weights[idx]
+                )
                 next_state = stepper.detach(next_state)
 
             train_metrics = {
@@ -200,8 +202,6 @@ class Magic:
         log: Logger | None = None, eval_sets: Sequence[tuple[Tensor, Tensor]] = (),
     ) -> tuple[OptimState, Tensor]:
         """MAGIC: backpropagate `d_state` = df/ds_{start + n_steps} [#fns, ...] (see `OptimState.cotangent`)
-        `log`: gets, per step and fn i, "f/i" = f_i(s_t) on the examples (X_i, Y_i) of `eval_sets`, "d_state/i" (and
-        "d_state/i <group>" of each group of the state, if several: lines of the same panel) and "d_weights/i"
         Returns: (df/ds_start, df/dw [#fns, N])
         """
         d_state = d_state.apply(lambda t: t.to(self.device))
@@ -220,7 +220,9 @@ class Magic:
             weights = torch.ones(len(indices), device=self.device, dtype=X.dtype).requires_grad_()
             step_fn = lambda params, w: self.objective.forward(params, X, Y, w)
             stepped = state.step(t, step_fn, weights, known=next_state)[0]
-            per_fn = [backward(stepped, d_state.apply(lambda d: d[i]), [*state, weights]) for i in range(n_fns)]  # (*d_state_i, d_weights_i)
+            per_fn = [  # (*d_state_i, d_weights_i)
+                backward(stepped, d_state.apply(lambda d: d[i]), [*state, weights]) for i in range(n_fns)
+            ]
             *per_tensor, d_batch_weights = (torch.stack(d) for d in zip(*per_fn))
             d_state = d_state.unflatten(per_tensor)
             next_state = state
@@ -336,7 +338,7 @@ class TrainLog:
         """The eigenvalues, curvatures and stability threshold of the batch Hessian at step `t`"""
         log, carry, params = self.logger.log, self.carry, state.params
         X, Y, _ = self.magic.loader.get_batch(t)
-        if self.magic.compile and not isinstance(state, SecondOrderState):
+        if self.magic.compile and not isinstance(state, CentralFlowState):
             hvp_fn = hvp_from_forward(functools.partial(self.magic.objective.forward, X=X, Y=Y), params, compile=True)
         else:
             hvp_fn = self.magic.objective.hvp_fn(params, X, Y)

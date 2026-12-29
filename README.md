@@ -12,13 +12,15 @@ At the [edge of stability](https://arxiv.org/abs/2103.00065), the backward pass 
 [central flow](https://arxiv.org/abs/2410.24206) (Cohen et al., 2024), a smooth model of GD's time-averaged
 trajectory, can be differentiated stably instead.
 
-![MAGIC backward pass: GD explodes, central flow stays bounded](docs/figures/magic_backward.png)
+![Fast flow vs. SGD, batch 256: test accuracy, tracked eigenvalues, MAGIC's df/dw per step](docs/figures/fast_flow_b256.png)
 
-![GD vs. central flow: training loss, top Hessian eigenvalue, test accuracy](docs/figures/gd_vs_central_flow.png)
+![Fast flow vs. SGD, batch 512: test accuracy, tracked eigenvalues, MAGIC's df/dw per step](docs/figures/fast_flow_b512.png)
+
+*Fast flow (the central flow from finite differences of gradients) vs. SGD on all of CIFAR-10, η = 0.1.*
 
 ![MAGIC predictions vs. retrained models through the central flow](docs/figures/magic_vs_retraining.png)
 
-*CNN (width 12) on 1024 CIFAR-10 images of 4 classes, full-batch, η = 0.1. Bottom: each point is a model retrained with
+*First and last figure: CNN (width 12) on 1024 CIFAR-10 images of 4 classes, full-batch, η = 0.1. Last: each point is a model retrained with
 the training weights perturbed by N(0, 0.01), loss on one test example.*
 
 ## Quick start
@@ -76,9 +78,7 @@ vector-Jacobian product for MAGIC:
 | name | what it is |
 |---|---|
 | `sgd`, `momentum`, `adam` | the usual first-order optimizers (full batch when `--batch-size` ≥ `--n-train`) |
-| `sharpness` | GD with step size $\eta \cdot 2 / \text{sharpness}$ |
-| `newton` | damped Newton, $(H + \text{shift}\, I)^{-1}$ times the gradient |
-| `staggeredflow` | the central flow without higher derivatives: $2k+1$ gradients per step at $\theta$ and $\theta \pm \epsilon\, u_i$ along $k$ tracked eigenvectors (one power iteration per step), eigenvalue $i$ capped at $2(1 - 0.05\,i)/\eta$ |
+| `fastflow` | the central flow without higher derivatives: $2k+1$ gradients per step at $\theta$ and $\theta \pm$ each probe, the probes being a square root of the oscillation covariance on $k$ tracked eigenvectors (one power iteration per step); every eigenvalue capped at $2/\eta$ |
 | `centralflow` | the central flow: LOBPCG for the top Hessian eigenpairs every step, third derivatives and a small semidefinite complementarity problem once eigenvalues are critical. Its exact adjoint includes the eigenvectors' derivative (MINRES). |
 
 ## Code map
@@ -88,9 +88,9 @@ vector-Jacobian product for MAGIC:
 | [main.py](main.py) | the CLI (`new`, `train`, `retrain`, `magic`) and `Experiment`, which builds everything from `config.json` |
 | [src/magic.py](src/magic.py) | `Magic`: the training loop, checkpoint replay, and the backward pass; `TrainLog`: training with logging |
 | [src/objective.py](src/objective.py) | the loss as a function of the params; Hessian-vector products; eval-set gradients |
-| [src/optimizers.py](src/optimizers.py) | `OptimState` and the first-order optimizers (incl. `StaggeredFlowState`: the central flow from finite differences of gradients), the learning-rate schedule |
-| [src/second_order.py](src/second_order.py) | optimizers that use Hessians: `SharpnessState`, `NewtonState`, `CentralFlowState` |
-| [src/lobpcg.py](src/lobpcg.py), [src/minres.py](src/minres.py), [src/sdcp.py](src/sdcp.py) | eigensolver, linear solver, and the small dense complementarity solver (with its implicit derivative) |
+| [src/optimizers.py](src/optimizers.py) | `OptimState` and the first-order optimizers (incl. `FastFlowState`: the central flow from finite differences of gradients), the learning-rate schedule |
+| [src/central_flow.py](src/central_flow.py) | the central flow: `CentralFlowState` |
+| [src/solvers.py](src/solvers.py) | the eigensolver LOBPCG, the linear solver MINRES, and the small dense complementarity solver (with its implicit derivative) |
 | [src/models.py](src/models.py), [src/data.py](src/data.py) | μP models (MLP, CNN/ResNet, ViT); datasets (MNIST, CIFAR-10, a synthetic majority task), subsets and loaders |
 | [experiments/](experiments/) | scripts that run on experiment directories: `evaluate`, `taylor`, `sweep`, `tune_lr`, `flows_vs_gd`, `drift`, `eig_tol`, `replot`, … |
 
@@ -101,5 +101,5 @@ python -m pytest test/                                   # ~80 s on CPU
 python -m pytest test/test_magic.py -k centralflow       # e.g. MAGIC through the central flow vs. finite differences
 ```
 
-The tests check MAGIC against autograd through the whole training run (first-order optimizers, `sharpness`, `staggeredflow`),
+The tests check MAGIC against autograd through the whole training run (first-order optimizers, `fastflow`),
 and against finite differences for the central flow. They also test the solvers and run the CLI end to end on tiny CPU configs.

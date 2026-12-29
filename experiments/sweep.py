@@ -25,8 +25,8 @@ from main import main as cli
 
 @click.command(help=__doc__)
 @click.argument("exp_dir", type=click.Path(path_type=Path, file_okay=False))
-@click.option("--kind", type=click.Choice(["drop", "randn"]), default="randn", show_default=True)
-@click.option("--alphas", type=str, default="0.001,0.01", show_default=True, help="comma-separated perturbation sizes")
+@click.option("--kind", type=click.Choice(["drop", "randn"]), default="drop", show_default=True)
+@click.option("--alphas", type=str, default="0.01", show_default=True, help="comma-separated perturbation sizes")
 @click.option("--n-train-subsets", type=int, default=20, show_default=True, help="retrained models per alpha")
 @click.option("--n-eval-subsets", type=int, default=5, show_default=True, help="eval subsets")
 @click.option("--n-test", type=int, default=1, show_default=True, help="test examples in each eval subset")

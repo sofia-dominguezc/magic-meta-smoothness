@@ -53,6 +53,10 @@ class Dataset:
         """(X, Y) of the examples `idx` (a CPU tensor), on CPU, X in the default dtype at call time."""
         raise NotImplementedError
 
+    def augment(self, X: Tensor, generator: torch.Generator) -> Tensor:
+        """A random augmentation of the batch `X` (on any device), drawn from the CPU `generator`."""
+        raise NotImplementedError(f"no augmentation for {type(self).__name__}")
+
     def subset(self, n: int, index: int = 0) -> Tensor:
         """The `index`-th random subset of `n` examples: sorted indices [n] (on CPU). An eval function is the mean loss
         over a subset of the test set."""
@@ -75,6 +79,18 @@ class Dataset:
         return 1 + alpha**0.5 * torch.randn(len(self), generator=torch.Generator().manual_seed(index), dtype=torch.float32).to(torch.get_default_dtype())
 
 
+def crop_and_flip(images: Tensor, generator: torch.Generator, padding: int = 4) -> Tensor:
+    """Each image [B, C, H, W] shifted by up to `padding` pixels (zeros outside) and mirrored with probability 1/2."""
+    B, C, H, W = images.shape
+    shift_y, shift_x = torch.randint(0, 2 * padding + 1, (2, B), generator=generator).to(images.device)
+    mirrored = (torch.rand(B, generator=generator) < 0.5).to(images.device)
+    rows = shift_y[:, None] + torch.arange(H, device=images.device)
+    cols = torch.arange(W, device=images.device).expand(B, W)
+    cols = shift_x[:, None] + torch.where(mirrored[:, None], W - 1 - cols, cols)
+    padded = torch.nn.functional.pad(images, [padding] * 4)
+    return padded[torch.arange(B, device=images.device)[:, None, None, None], torch.arange(C, device=images.device)[:, None, None], rows[:, None, :, None], cols[:, None, None, :]]
+
+
 class Images(Dataset):
     """MNIST or CIFAR10 from torchvision, kept as uint8 [N, C, H, W] and normalized per batch (or once, by `to`)."""
 
@@ -85,6 +101,7 @@ class Images(Dataset):
 
         data = getattr(torchvision.datasets, name)(root, train=train, download=True)
         X = torch.as_tensor(data.data)  # MNIST: [N, 28, 28]; CIFAR10: [N, 32, 32, 3]
+        self.name = name
         self.X = (X[:, None] if X.ndim == 3 else X.permute(0, 3, 1, 2)).contiguous()
         self.labels = torch.as_tensor(data.targets, dtype=torch.long)
         self.classes = list(data.classes)  # label -> name
@@ -97,6 +114,12 @@ class Images(Dataset):
         dtype = torch.get_default_dtype()
         X = (self.X[self.ids[idx]].to(dtype) / 255 - self.mean.to(dtype)) / self.std.to(dtype)
         return X, self.labels[idx]
+
+    def augment(self, X: Tensor, generator: torch.Generator) -> Tensor:
+        """Random crop (4 pixels of padding) and horizontal flip, CIFAR10 only."""
+        if self.name != "CIFAR10":
+            raise NotImplementedError(f"no augmentation for {self.name}")
+        return crop_and_flip(X, generator)
 
 
 class Majority(Dataset):
@@ -134,6 +157,7 @@ class Loader:
     device: torch.device | str | None = None
     seed: int = 0
     repeat: int = 1  # the same batch for `repeat` consecutive steps
+    augment: bool = False  # `dataset.augment` on the training batches, seeded by `seed` and the step
     _perm: tuple[int, Tensor] | None = field(default=None, repr=False)  # (epoch, its permutation), cached
 
     def batch_indices(self, step: int) -> Tensor:
@@ -152,6 +176,8 @@ class Loader:
         idx = self.batch_indices(step)
         X, Y = self.dataset.examples(idx)
         X, Y, idx = (t.to(self.device, non_blocking=True) for t in (X, Y, idx))
+        if self.augment:
+            X = self.dataset.augment(X, torch.Generator().manual_seed(self.seed * 2**20 + step // self.repeat))
         return X, Y, idx
 
     def iter_batches(self, indices: Tensor) -> Iterator[tuple[Tensor, Tensor]]:

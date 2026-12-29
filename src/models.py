@@ -120,6 +120,49 @@ class ResNet(nn.Module):
         return self.out(F.gelu(norm(x, (1, 2, 3))).mean((2, 3)))
 
 
+class ConvBlock(nn.Module):
+    """3x3 conv, `norm`, GeLU, then 2x2 average pooling if `pool`"""
+
+    def __init__(self, in_ch: int, out_ch: int, pool: bool = False):
+        super().__init__()
+        self.conv = nn.Conv2d(in_ch, out_ch, 3, padding=1)
+        self.pool = pool
+
+    def forward(self, x: Tensor) -> Tensor:
+        x = F.gelu(norm(self.conv(x), (1, 2, 3)), approximate="tanh")
+        return F.avg_pool2d(x, 2) if self.pool else x
+
+
+class ResidualBlock(nn.Module):
+    def __init__(self, channels: int):
+        super().__init__()
+        self.block1, self.block2 = ConvBlock(channels, channels), ConvBlock(channels, channels)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return x + self.block2(self.block1(x))
+
+
+class ResNet9(nn.Module):
+    """The ResNet-9 of github.com/andrewilyas/mini-magic-jax (settings/cifar.py), with the parameter-free `norm` in place of its batch norm: conv blocks of `width`,
+    2, 4 and 8 * width channels (the last three pooled), a residual block after the 2nd and the 4th, global average pooling (4x4 there)
+    and a linear readout. PyTorch's default init and learning rates (no μP)."""
+
+    def __init__(self, in_shape: tuple[int, ...], out_dim: int, width: int = 64):
+        super().__init__()
+        self.layers = nn.Sequential(
+            ConvBlock(in_shape[0], width),
+            ConvBlock(width, 2 * width, pool=True),
+            ResidualBlock(2 * width),
+            ConvBlock(2 * width, 4 * width, pool=True),
+            ConvBlock(4 * width, 8 * width, pool=True),
+            ResidualBlock(8 * width),
+        )
+        self.out = nn.Linear(8 * width, out_dim)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.out(self.layers(x).mean((2, 3)))
+
+
 class TransformerBlock(nn.Module):
     def __init__(self, dim: int, heads: int):
         super().__init__()
@@ -151,7 +194,11 @@ class ViT(nn.Module):
     """Pre-norm ViT with `patch` x `patch` patches, fixed 2-D sin-cos positional embeddings, heads of `head_dim` dims,
     mean pooling and a linear readout (the defaults: SimpleViT's 64 dims, 3 blocks of 8 heads, patches of 4)."""
 
-    def __init__(self, in_shape: tuple[int, ...], out_dim: int, width: int = 64, depth: int = 3, head_dim: int = 8, patch: int = 4):
+    def __init__(
+        self, in_shape: tuple[int, ...], out_dim: int,
+        width: int = 128, depth: int = 6, head_dim: int = 32,
+        patch: int = 2,
+    ):
         super().__init__()
         C, H, W = in_shape
         self.patch = patch
@@ -171,4 +218,4 @@ class ViT(nn.Module):
         return self.out(norm(x, -1).mean(1))
 
 
-MODELS: dict[str, type[nn.Module]] = {"mlp": MLP, "simple_cnn": SimpleCNN, "cnn": ResNet, "vit": ViT}
+MODELS: dict[str, type[nn.Module]] = {"mlp": MLP, "simple_cnn": SimpleCNN, "cnn": ResNet, "resnet9": ResNet9, "vit": ViT}

@@ -37,7 +37,7 @@ from main import Experiment
 from src.magic import Magic
 from src.logging import fig_title
 from src.optimizers import OptimState
-from src.second_order import SecondOrderState
+from src.central_flow import CentralFlowState
 
 
 def spec_norms(D: Tensor) -> Tensor:
@@ -233,7 +233,7 @@ def main(exp_dir, n_models, eps, direction, n_test, curvature_every, scale, devi
     if replot:
         results = json.loads((out_dir / "results.json").read_text())
     else:
-        if isinstance(exp.init_state, SecondOrderState):
+        if isinstance(exp.init_state, CentralFlowState):
             raise click.UsageError(f"{exp.cfg.optimizer} isn't supported (first-order optimizers only)")
         results = run(exp, out_dir, n_models, eps, direction, n_test, curvature_every)
     plot(out_dir, results, exp.name, scale, show)
