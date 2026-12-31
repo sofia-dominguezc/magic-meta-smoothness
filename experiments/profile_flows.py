@@ -127,8 +127,8 @@ def profile_flows(exp_dir: Path, tag: str | None, ks: str, steps: int, eig_iters
                 continue
             fresh = {n: p.clone() for n, p in params.items()}
             if name == "fastflow":
-                factor = 1e-3 * torch.eye(k - 1).to(next(iter(fresh.values())))  # (k - 1 critical probes and the spare)
-                state = cls(params=fresh, lr=lr, wd=cfg.weight_decay, eigvecs={n: v[:k].clone() for n, v in eigvecs.items()}, factor={"factor": factor})
+                sigma = 1e-3 * torch.eye(k - 1).to(next(iter(fresh.values())))  # (k - 1 critical probes and the spare)
+                state = cls(params=fresh, lr=lr, wd=cfg.weight_decay, eigvecs={n: v[:k].clone() for n, v in eigvecs.items()}, sigma={"sigma": sigma})
             elif name == "gd":
                 state = cls(params=fresh, lr=lr, wd=cfg.weight_decay)
             else:

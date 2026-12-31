@@ -18,10 +18,10 @@ trajectory, can be differentiated stably instead.
 
 *Fast flow (the central flow from finite differences of gradients) vs. SGD on all of CIFAR-10, η = 0.1.*
 
-![MAGIC predictions vs. retrained models through the central flow](docs/figures/magic_vs_retraining.png)
+![MAGIC predictions vs. retrained models through the fast flow](docs/figures/fast_flow_magic_vs_retraining.png)
 
-*First and last figure: CNN (width 12) on 1024 CIFAR-10 images of 4 classes, full-batch, η = 0.1. Last: each point is a model retrained with
-the training weights perturbed by N(0, 0.01), loss on one test example.*
+*MAGIC through the fast flow vs. retraining: CNN (width 12) on 1000 CIFAR-10 images of 4 classes, full-batch, η = 0.1, 1000 steps.
+Each point is a model retrained with a random 1% of the training examples dropped, loss on one test example.*
 
 ## Quick start
 

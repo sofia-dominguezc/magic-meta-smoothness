@@ -8,7 +8,7 @@ from src.data import Dataset, Loader, Majority
 from src.objective import cross_entropy, Objective
 from src.solvers import hessian_eigs
 from src.magic import Magic, TrainLog
-from src.models import MLP, Linear, ResNet, ResNet9, SimpleCNN, ViT
+from src.models import MLP, Linear, ResNet, ResNet9, ResNet9MuP, SimpleCNN, ViT
 from src.optimizers import AdamState, FastFlowState, LRSchedule, MomentumState, SGDState
 from src.central_flow import CentralFlowState
 from src.logging import Logger, l2_norm
@@ -87,7 +87,7 @@ def test_magic_matches_autograd_through_training(optimizer, float64):
     """MAGIC's df/dw must equal autograd through the whole unrolled training."""
     magic, train_ds, test_loader, state = fastflow_setup() if optimizer == "fastflow" else setup(optimizer)
     n_steps, eval_sets = 11, [torch.arange(10), torch.arange(20, 50)]
-    if optimizer == "fastflow":  # the spare joins the factor and one more eigvec is tracked
+    if optimizer == "fastflow":  # the spare joins `sigma` and one more eigvec is tracked
         final = magic.train(state, n_steps=n_steps, pbar=False)
         assert final.stats["oscillation/1"] > 0  # a critical probe: the spare has joined
     outputs, d_weights = backprop(magic, state, n_steps, [test_loader.dataset.examples(idx) for idx in eval_sets])
@@ -133,7 +133,7 @@ def test_fastflow_magic_matches_finite_differences(float64):
     magic, train_ds, test_loader, state = fastflow_setup()
     n_steps, eval_sets = 8, [test_loader.dataset.examples(idx) for idx in (torch.arange(10), torch.arange(20, 50))]
     final = magic.train(state, n_steps=n_steps, pbar=False)
-    assert final.factor["factor"].norm() > 0  # an oscillating probe and the spare
+    assert final.sigma["sigma"].norm() > 0  # an oscillating probe and the spare
     _, d_weights = magic.backprop(state, final.cotangent(magic.objective.eval_grads(final.params, eval_sets)[1]), n_steps=n_steps)
 
     direction, eps = torch.randn(len(train_ds), generator=torch.Generator().manual_seed(0)), 1e-5
@@ -149,8 +149,8 @@ def test_centralflow_curvatures_match_autograd(float64):
     hvp_fn = magic.objective.hvp_fn(state.params, X, Y)
     sharpness = hessian_eigs(hvp_fn, state.eigvecs, rtol=1e-8)[0][0]
     state = replace(state, lr=LRSchedule(6 / sharpness.item()))
-    stepped = state.step(0, lambda p, w: magic.objective.forward(p, X, Y, w), torch.ones(len(X)))[0]
-    n, critical = stepped.n_critical, stepped.critical
+    next_state = state.step(0, lambda p, w: magic.objective.forward(p, X, Y, w), torch.ones(len(X)))[0]
+    n, critical = next_state.n_critical, next_state.critical
     assert n >= 3
     params = {k: p.detach().requires_grad_() for k, p in state.params.items()}
     grads = torch.autograd.grad(magic.objective.forward(params, X, Y)[0], params, create_graph=True)
@@ -159,9 +159,9 @@ def test_centralflow_curvatures_match_autograd(float64):
             H_v = torch.autograd.grad(sum((grads[k] * critical[k][j]).sum() for k in grads), params, create_graph=True)
             curvature = sum((critical[k][i] * H_v[k]).sum() for k in H_v)
             curvature_grad = torch.autograd.grad(curvature, params, retain_graph=True)
-            torch.testing.assert_close(stepped.curvatures["curvatures"][i, j], curvature.detach(), rtol=1e-10, atol=1e-12)
+            torch.testing.assert_close(next_state.curvatures["curvatures"][i, j], curvature.detach(), rtol=1e-10, atol=1e-12)
             for k, expected in curvature_grad.items():
-                torch.testing.assert_close(stepped.curvature_grads[k][i, j], expected, rtol=1e-10, atol=1e-12)
+                torch.testing.assert_close(next_state.curvature_grads[k][i, j], expected, rtol=1e-10, atol=1e-12)
 
 
 @pytest.mark.parametrize("optimizer", ["momentum", "adam"])
@@ -370,7 +370,7 @@ class Noise(Dataset):
         return self.X[idx], self.labels[idx]
 
 
-@pytest.mark.parametrize("model_cls, kwargs", [(SimpleCNN, dict(width=4)), (ResNet, dict(width=4)), (ResNet9, dict(width=4)), (ViT, dict(width=8, head_dim=4, depth=1))])
+@pytest.mark.parametrize("model_cls, kwargs", [(SimpleCNN, dict(width=4)), (ResNet, dict(width=4)), (ResNet9, dict(width=4)), (ResNet9MuP, dict(width=4)), (ViT, dict(width=8, head_dim=4, depth=1))])
 def test_models_support_logging_and_magic(model_cls, kwargs, tmp_path):
     """Double backward (through the loss and the step) and LOBPCG (needed for the logged metrics and MAGIC) work through the models."""
     train_ds, test_ds = Noise((3, 8, 8)), Noise((3, 8, 8), seed=1)

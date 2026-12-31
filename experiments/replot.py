@@ -31,7 +31,7 @@ def slice_steps(metrics: dict, steps: tuple[int, int]) -> dict:
 
 
 def replot(metrics_path: Path, name: str, eigs: dict, eos: float, yscale: str | None = None, log_derivative: bool = False,
-           smooth: bool = True, step_scale: int = 1, steps: tuple[int, int] | None = None):
+           smooth: bool = True, step_scale: int = 1, steps: tuple[int, int] | None = None, eig_limit: float | None = None):
     """`yscale`: forces "log" / "linear" on the log-scale panels and "eig" (None: the defaults).
     `eos`: the stability threshold, drawn in the "eig" panel if no "eig/threshold" is logged. `eigs`: the full model's metrics, whose
     "eig/i" are drawn as |1 - P eig| in the derivative plot, with P = eos / "eig/threshold" (without it, |1 - eig|).
@@ -41,7 +41,7 @@ def replot(metrics_path: Path, name: str, eigs: dict, eos: float, yscale: str | 
         metrics, eigs = slice_steps(metrics, steps), slice_steps(eigs, steps)
         metrics_path = metrics_path.with_stem(f"{metrics_path.stem}_zoom_{steps[0] // step_scale}_{steps[1] // step_scale}")
         name = f"{name}\nsteps {steps[0] // step_scale}-{steps[1] // step_scale}"
-    plot_metrics(metrics, metrics_path, name, smooth=smooth, step_scale=step_scale, yscale=yscale,
+    plot_metrics(metrics, metrics_path, name, smooth=smooth, step_scale=step_scale, yscale=yscale, eig_limit=eig_limit,
                  eos=eos if "eig/threshold" not in metrics else None)  # (`train` logs its threshold as a line)
     derivs = [k for k in metrics if k == "tangent_norm" or k.startswith("d_state/")]  # directions propagated by the training
     if derivs and log_derivative:
@@ -73,7 +73,7 @@ def replot_experiment(exp_dir: Path, yscale: str | None, log_derivative: bool, s
     """`replot` DIR/full_model and DIR/magic; `steps` (of the config): only this range (see `replot`)"""
     exp = Experiment(exp_dir, "cpu")
     eigs = torch.load(exp_dir / "full_model" / "metrics.pt", weights_only=True) if (exp_dir / "full_model" / "metrics.pt").exists() else {}
-    common = dict(eigs=eigs, eos=exp.init_state.stability_threshold, yscale=yscale, log_derivative=log_derivative, step_scale=exp.substeps,
+    common = dict(eigs=eigs, eos=exp.init_state.stability_threshold, yscale=yscale, log_derivative=log_derivative, step_scale=exp.substeps, eig_limit=exp.eig_limit,
                   steps=None if steps is None else (steps[0] * exp.substeps, steps[1] * exp.substeps))
     for sub, name, smooth in (("full_model", exp.name, exp.smooth_plots),
                               ("magic", f"MAGIC: df/ds_t and df/dw_t; {exp.name}", False)):

@@ -13,7 +13,7 @@ from torch.func import grad, jvp
 from torch.utils._pytree import tree_map as tmap
 
 from src.objective import (
-    Vector, debiased_ema, dot, dots, gram, normalized, pair_differences,
+    Vector, dot, dots, gram, normalized, pair_differences,
     power_iteration, scaled, stack, unstack,
 )
 
@@ -22,9 +22,9 @@ Grads = tuple[dict[str, Tensor], Tensor | None, Tensor | None]  # (grads, loss, 
 StepOutput = tuple[dict[str, Tensor], Tensor | None, Tensor | None]  # (update = the step's direction: change of the params / -lr, loss, outputs)
 
 
-def backward(stepped: "OptimState", d_stepped: "OptimState", inputs: Sequence[Tensor]) -> tuple[Tensor, ...]:
-    """d_stepped -> d_inputs through the graph of `stepped` (kept)"""
-    outputs, d_outputs = zip(*[(s, d) for s, d in zip(stepped, d_stepped) if s.requires_grad])  # (the others: constants of the step)
+def backward(next_state: "OptimState", d_next_state: "OptimState", inputs: Sequence[Tensor]) -> tuple[Tensor, ...]:
+    """d_next_state -> d_inputs through the graph of `next_state` (kept)"""
+    outputs, d_outputs = zip(*[(s, d) for s, d in zip(next_state, d_next_state) if s.requires_grad])  # (the others: constants of the step)
     return torch.autograd.grad(outputs, inputs, d_outputs, retain_graph=True, materialize_grads=True)
 
 
@@ -98,7 +98,7 @@ class LRSchedule:
     kind: str = "constant"
     warmup: int = 0
     n_steps: int = 0
-    FINAL_FRACTION: ClassVar[float] = 0.1
+    FINAL_FRACTION: ClassVar[float] = 0.0
 
     def __call__(self, t: int) -> float:
         if t < self.warmup:
@@ -162,8 +162,8 @@ class OptimState:
         differentiable functions: no loss graph) and reuses the gradients `known` saved (then no loss and outputs)"""
         saved = unstack(known.saved_grads)[0] if known is not None and known.saved_grads else None
         grads, loss, out = self._grads(forward_fn, self.params, weights, known is not None, saved)
-        stepped, update = self._update(t, grads)
-        return replace(stepped, saved_grads=tmap(lambda g: g.detach()[None], grads)), update, loss, out
+        next_state, update = self._update(t, grads)
+        return replace(next_state, saved_grads=tmap(lambda g: g.detach()[None], grads)), update, loss, out
 
     def _grads(
         self, forward_fn: Forward, params: Vector, weights: Tensor | None, differentiable: bool = False, saved: Vector | None = None
@@ -265,21 +265,20 @@ class FastFlowState(OptimState):
     """Central flow on the top Hessian subspace from 2k + 1 gradients (at `p` and `p +- probe_i`), every eigenvalue capped at `2 / lr`.
     The probes are GD's oscillations: each step grows them as a GD step would, then projects them on the next top subspace.
 
-    - Critical probes: the rows of `factor` on the first k - 1 eigvecs (a square root of the oscillation covariance).
-    - Spare probe: the last eigvec times `lr * |gradient|`, without force. It joins the factor once its curvature reaches the cap.
-    - Next eigvecs: Gram-Schmidt of the H probe_i (one power iteration of the subspace)."""
+    - Critical probes: the rows of `sigma` on the first k - 1 eigvecs, the principal axes of the oscillation covariance times their stds.
+    - Spare probe: the last eigvec times `lr * |gradient|`, without force. It joins `sigma` once its curvature reaches the cap.
+    - Next eigvecs: Gram-Schmidt of the H probe_i (one power iteration of the subspace).
+    - Drop: once the smallest critical probe is below the edge and `DROP` times smaller than the largest, the last critical eigvec is the spare again.
+    """
 
-    EMA: ClassVar[float] = 0.9  # of the curvature gradients
-    ALPHA: ClassVar[float] = 0.2  # probes <- (1 - 2 ALPHA) probes + ALPHA lr H probes; 1: GD's own oscillation, lr H - I
+    SUBSTEPS: ClassVar[int] = 1  # the probes' rate becomes ALPHA / SUBSTEPS
+    ALPHA: ClassVar[float] = 0.4  # probes <- (1 - 2 ALPHA) probes + ALPHA lr H probes; 1: GD's own oscillation, lr H - I
+    DROP: ClassVar[float] = 31.6  # largest / smallest critical probe above which the smallest is the spare again
 
     # {name: [k, *shape]} orthonormal, the spare last; k = 1 at the start
     eigvecs: dict[str, Tensor] = group(lambda state: stack([normalized(random_like_params(state))]))
-    # {"factor": [k - 1, k - 1]} the critical probes on the first k - 1 eigvecs
-    factor: dict[str, Tensor] = group(lambda state: {"factor": next(iter(state.params.values())).new_zeros(0, 0)})
-    # {name: [k, *shape]} weighted sums of the d(curvature along probe i)/d(params) (`debiased_ema`)
-    curvature_ema: dict[str, Tensor] = group(lambda state: tmap(lambda p: p.new_zeros(0, *p.shape), state.params))
-    # {"weight": [k]} total weight of each sum
-    ema_weight: dict[str, Tensor] = aux(lambda state: {"weight": next(iter(state.params.values())).new_zeros(0)})
+    # {"sigma": [k - 1, k - 1]} the critical probes on the first k - 1 eigvecs, orthogonal, largest first
+    sigma: dict[str, Tensor] = group(lambda state: {"sigma": next(iter(state.params.values())).new_zeros(0, 0)})
 
     def step(self, t: int, forward_fn: Forward, weights: Tensor | None = None, known: Self | None = None) -> tuple[Self, *StepOutput]:
         saved = unstack(known.saved_grads) if known is not None and known.saved_grads else None
@@ -291,9 +290,9 @@ class FastFlowState(OptimState):
         return replace(next_state, saved_grads=tmap(torch.detach, stack(point_grads))), update, loss, out
 
     def _probes(self, t: int, grads: Vector) -> Tensor:
-        """The probes on the eigvecs [k, k]: the factor, then the spare at `lr * |gradient|`"""
+        """The probes on the eigvecs [k, k]: `sigma`, then the spare at `lr * |gradient|`"""
         reg_grads = tmap(lambda p, g: g + self.wd * p, self.params, grads)
-        return torch.block_diag(self.factor["factor"], self.lr(t) * dot(reg_grads, reg_grads).sqrt())
+        return torch.block_diag(self.sigma["sigma"], self.lr(t) * dot(reg_grads, reg_grads).sqrt())
 
     def _pairs(self, probes: Tensor) -> list[Vector]:
         """`p + probe_i`, `p - probe_i` for each probe"""
@@ -303,36 +302,46 @@ class FastFlowState(OptimState):
 
     def _points_update(self, t: int, probes: Tensor, point_grads: Sequence[Vector]) -> tuple[Self, Vector]:
         """(the state after step `t`, the update) with the gradients at `p` and at the pairs of `probes`"""
-        lr, n_critical = self.lr(t), len(probes) - 1
+        lr = self.lr(t)
         H_probes, curvature_steps = pair_differences(point_grads)
         squared_norms = probes.square().sum(1)
         on_eigvecs = gram(H_probes, self.eigvecs)  # [k, k] H probe_i on the eigvecs
         curvatures = (probes * on_eigvecs).sum(1) / squared_norms  # along each probe
-        ema = debiased_ema(self.EMA, self.curvature_ema, self.ema_weight["weight"], scaled(curvature_steps, 1 / squared_norms))
-        curvature_grads, curvature_ema, weight = ema
 
-        joins = bool(lr * (curvatures[-1] + self.wd) >= 2)  # the spare is critical: it oscillates, one more eigvec is the spare
-        next_eigvecs = power_iteration(H_probes, joins)
-        n_next = n_critical + joins
-        kept = (1 - 2 * self.ALPHA + self.ALPHA * lr * self.wd) * probes @ gram(self.eigvecs, next_eigvecs)
-        grown = (kept + self.ALPHA * lr * gram(H_probes, next_eigvecs))[:n_next, :n_next]  # a GD step, on the next critical eigvecs
-
-        reg_grads = tmap(lambda p, g: g + self.wd * p, self.params, point_grads[0])
-        variances = F.pad(grown[:n_critical].square().sum(1), (0, 1))  # the spare: no force
-        direction = tmap(lambda g, C_grad: g + torch.tensordot(variances / 2, C_grad, 1), reg_grads, curvature_grads)
-        critical = tmap(lambda u: u[:-1], self.eigvecs)  # at the edge, where Euler's step flips the sign: half of it
-        direction = tmap(lambda d, u: d - torch.tensordot(dots(critical, direction) / 2, u, 1), direction, critical)
-        params = tmap(lambda p, d: p - lr * d, self.params, direction)
+        next_eigvecs, sigma, variances = self._next_probes(lr, probes, H_probes, curvatures)
+        direction = self._direction(point_grads[0], scaled(curvature_steps, 1 / squared_norms), variances)
+        params = tmap(lambda p, d: p - lr / self.SUBSTEPS * d, self.params, direction)
 
         with torch.no_grad():
             off_eigvecs = (1 - on_eigvecs.square().sum(1) / dots(H_probes, H_probes)).clamp_min(0).sqrt()
-            per_probe = {"sharpness": curvatures, "oscillation": squared_norms[:-1].sqrt(), "eig_residual": off_eigvecs}  # (no spare oscillation)
+            per_probe = {"sharpness": curvatures, "oscillation": squared_norms[:-1].sqrt(), "eig_residual": off_eigvecs}
             stats = {f"{name}/{i + 1}": value for name, values in per_probe.items() for i, value in enumerate(values.unbind())}
-        next_state = replace(
-            self, params=params, eigvecs=next_eigvecs, factor={"factor": grown},
-            curvature_ema=curvature_ema, ema_weight={"weight": weight}, stats=stats,
-        )
+        next_state = replace(self, params=params, eigvecs=next_eigvecs, sigma={"sigma": sigma}, stats=stats)
         return next_state, direction
+
+    def _next_probes(self, lr: float, probes: Tensor, H_probes: Vector, curvatures: Tensor) -> tuple[Vector, Tensor, Tensor]:
+        """(the next eigvecs, the next `sigma`, the variances [k] of the grown critical probes, 0 for the spare)"""
+        n_critical = len(probes) - 1
+        joins = bool(lr * (curvatures[-1] + self.wd) >= 2)  # the spare is critical: it oscillates, one more eigvec is the spare
+        next_eigvecs = power_iteration(H_probes, joins)
+        n_next = n_critical + joins
+        rate = self.ALPHA / self.SUBSTEPS
+        kept = (1 - 2 * rate + rate * lr * self.wd) * probes @ gram(self.eigvecs, next_eigvecs)
+        grown = (kept + rate * lr * gram(H_probes, next_eigvecs))[:n_next, :n_next]  # a GD step, on the next critical eigvecs
+        _, stds, axes = torch.linalg.svd(grown)  # the same covariance, on its principal axes
+        sigma = stds[:, None] * axes
+        shrinks = n_critical > 1 and not joins and bool(lr * (curvatures[-2] + self.wd) < 2)  # the smallest critical probe
+        if shrinks and bool(self.DROP * stds[-1] < stds[0]):  # the last critical eigvec is the spare again, the spare is dropped
+            next_eigvecs = tmap(lambda rows: rows[:-1], next_eigvecs)
+            sigma = sigma[:-1, :-1]
+        return next_eigvecs, sigma, F.pad(grown[:n_critical].square().sum(1), (0, 1))
+
+    def _direction(self, grads: Vector, curvature_grads: Vector, variances: Tensor) -> Vector:
+        """Gradient + force of the oscillations, but only half on the critical eigvecs"""
+        reg_grads = tmap(lambda p, g: g + self.wd * p, self.params, grads)
+        direction = tmap(lambda g, C_grad: g + torch.tensordot(variances / 2, C_grad, 1), reg_grads, curvature_grads)
+        critical = tmap(lambda u: u[:-1], self.eigvecs)  # at the edge, where Euler's step flips the sign
+        return tmap(lambda d, u: d - torch.tensordot(dots(critical, direction) / 2, u, 1), direction, critical)
 
     @property
     def stability_threshold(self) -> float:

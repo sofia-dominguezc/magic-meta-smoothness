@@ -207,7 +207,7 @@ class Magic:
         d_state = d_state.apply(lambda t: t.to(self.device))
         eval_sets = to_device([list(eval_set) for eval_set in eval_sets], self.device)
         replayed_states = self.replay(init_state, n_steps=n_steps, start=start, passes=passes)
-        next_state = next(replayed_states).apply(lambda t: t.to(self.device))
+        known_next = next(replayed_states).apply(lambda t: t.to(self.device))
         n_fns = len(next(iter(d_state)))
         d_weights = torch.zeros(n_fns, len(self.loader.dataset), device=self.device)  # df/dw
 
@@ -219,13 +219,19 @@ class Magic:
 
             weights = torch.ones(len(indices), device=self.device, dtype=X.dtype).requires_grad_()
             step_fn = lambda params, w: self.objective.forward(params, X, Y, w)
-            stepped = state.step(t, step_fn, weights, known=next_state)[0]
-            per_fn = [  # (*d_state_i, d_weights_i)
-                backward(stepped, d_state.apply(lambda d: d[i]), [*state, weights]) for i in range(n_fns)
-            ]
-            *per_tensor, d_batch_weights = (torch.stack(d) for d in zip(*per_fn))
-            d_state = d_state.unflatten(per_tensor)
-            next_state = state
+            next_state = state.step(t, step_fn, weights, known=known_next)[0]
+
+            d_before = [tensor.new_empty(n_fns, *tensor.shape) for tensor in state]  # df/d(state before the step)
+            d_batch_weights = weights.new_empty(n_fns, len(indices))
+            for i in range(n_fns):
+                *d_tensors, d_batch_weights[i] = backward(
+                    next_state, d_state.apply(lambda d: d[i]), [*state, weights]
+                )
+                for rows, d_tensor in zip(d_before, d_tensors):
+                    rows[i] = d_tensor
+
+            d_state = d_state.unflatten(d_before)
+            known_next = state
             d_weights.index_add_(-1, indices, d_batch_weights)
 
             if log is not None:

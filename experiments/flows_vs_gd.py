@@ -10,7 +10,7 @@ Outputs in DIR/vs_gd/ (metrics.pt and metrics.png), one line per model (gd, cf, 
 - test_loss, test_acc: on --n-test test examples every --eval-every steps
 - distance: |w - c|; travel: |w - w_0|, |c - w_0| (how far the models move at all)
 - eig: the top Hessian eigenvalue of the batch loss at w (LOBPCG, every --eig-every steps), the ones the flows track, and 2 / lr
-- oscillation: the flow's predicted std sqrt(E|U^T (w - c)|^2) (cf: sqrt(tr Sigma); ff: |factor|) and GD's sample of it
+- oscillation: the flow's predicted std sqrt(E|U^T (w - c)|^2) (cf: sqrt(tr Sigma); ff: |sigma|) and GD's sample of it
   (gd-cf, gd-ff), U = the flow's oscillation directions; n_critical: the central flow's
 
 """
@@ -83,7 +83,7 @@ def flows_vs_gd(exp_dir: Path, device: str = "cpu", compile: bool = False, cf: b
                     directions, oscillation = flat(state.critical, 1), state.stats["oscillation"]
                     log(t, **{f"eig/{name}": state.stats["eig/1"], f"n_critical/{name}": state.stats["n_critical"], f"loss/{name}+osc": loss + oscillation**2 / lr})
                 else:
-                    directions, oscillation = flat(state.eigvecs, 1), state.factor["factor"].norm()
+                    directions, oscillation = flat(state.eigvecs, 1), state.sigma["sigma"].norm()
                     log(t, **{"eig/ff": state.stats["sharpness/1"]})
                 log(t, **{f"oscillation/{name}": oscillation, f"oscillation/gd-{name}": (directions @ (gd_params - params)).norm()})
         if t < end and (t - start) % eig_every == 0:

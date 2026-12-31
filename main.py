@@ -63,7 +63,7 @@ class ExperimentConfig:
     lr_schedule: str = "constant"  # or cosine, after `warmup` linear steps (models.LRSchedule)
     warmup: int = 0
     weight_decay: float = 0.0
-    n_steps: int = 400  # gradient descent steps (the central flow: SUBSTEPS optimizer steps each, see `Experiment.steps`)
+    n_steps: int = 400  # gradient descent steps (the central flow, fastflow: SUBSTEPS optimizer steps each, see `Experiment.steps`)
     start: int = 0  # train for this many steps before changing weights/logging
     dtype: str = "fp32"  # or bf16: fp32 states with bfloat16 autocast, tf32: fp32 with TF32 convolutions and matmuls (GPU)
 
@@ -119,7 +119,12 @@ class Experiment:
     @property
     def substeps(self) -> int:
         """Optimizer steps per step of the config"""
-        return CentralFlowState.SUBSTEPS if self.cfg.optimizer == "centralflow" else 1
+        return {"centralflow": CentralFlowState.SUBSTEPS, "fastflow": FastFlowState.SUBSTEPS}.get(self.cfg.optimizer, 1)
+
+    @property
+    def eig_limit(self) -> float | None:
+        """Top of the eigenvalue plots: twice the stability threshold at the largest lr (not for Adam's per-element step sizes)"""
+        return None if self.cfg.optimizer == "adam" else 2 * self.init_state.stability_threshold / self.cfg.lr
 
     @property
     def smooth_plots(self) -> bool:
@@ -264,12 +269,13 @@ def new(exp_dir: Path, **kwargs):
 @click.option("--n-test", type=int, default=0, show_default=True, help="test examples (a fresh random subset at each eval, the whole test set at the last step) the test loss is logged on (0: always the whole test set)")
 @click.option("--ema-decay", type=float, default=0.9, show_default=True, help="also log the test loss and metrics of the EMA of the params with this decay, the direction params - EMA of --curvature (0: don't; centralflow: only with --curvature)")
 @click.option("--checkpoint-every", type=int, default=0, show_default=True, help="save the state every this many steps (0: only the final one): a killed train continues from the last one, and magic replays only between them")
+@click.option("--plot-every", type=int, default=500, show_default=True, help="every this many steps, redraw the plot of the metrics and save the state as final.pt, overwritten: a killed train continues from it (0: only at the checkpoints)")
 @show_option
-def train(exp_dir, device, compile, force, num_top_eigs, num_neg_eigs, eig_every, curvature, tangent, eval_every, n_test, ema_decay, checkpoint_every, show):
+def train(exp_dir, device, compile, force, num_top_eigs, num_neg_eigs, eig_every, curvature, tangent, eval_every, n_test, ema_decay, checkpoint_every, plot_every, show):
     exp = Experiment(exp_dir, device, compile)
     full_dir = exp_dir / "full_model"
     start, n_steps = exp.steps
-    logger = Logger(exp.name, step_scale=exp.substeps, smooth=exp.smooth_plots)
+    logger = Logger(exp.name, step_scale=exp.substeps, smooth=exp.smooth_plots, eig_limit=exp.eig_limit)
     if force:
         shutil.rmtree(full_dir / "checkpoints", ignore_errors=True)
         (full_dir / "final.pt").unlink(missing_ok=True)
@@ -292,9 +298,10 @@ def train(exp_dir, device, compile, force, num_top_eigs, num_neg_eigs, eig_every
     )
     for t, state in train_log.train.trace(state, n_steps=start + n_steps - first, start=first):
         last = t == start + n_steps
-        if last or checkpoint_every and t > first and (t - start) % (checkpoint_every * exp.substeps) == 0:
-            if not last:
-                exp.save_state(full_dir / "checkpoints" / f"{t}.pt", state, t)
+        every = lambda interval: interval and t > first and (t - start) % (interval * exp.substeps) == 0
+        if every(checkpoint_every) and not last:
+            exp.save_state(full_dir / "checkpoints" / f"{t}.pt", state, t)
+        if last or every(checkpoint_every) or every(plot_every):
             exp.save_state(full_dir / "final.pt", state, t, log=to_device(train_log.carry, "cpu"))
             logger.finish(full_dir / "metrics.pt")
     logger.finish(full_dir / "metrics.pt")  # (with the logs of the last state)

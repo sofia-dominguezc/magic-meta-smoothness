@@ -62,13 +62,14 @@ def panel_order(panel: str) -> int:
 
 def plot_metrics(
     metrics: dict, path: Path, title: str, *, smooth: bool = True, step_scale: int = 1,
-    eos: float | None = None, yscale: str | None = None, log_panels: Collection[str] = (),
+    eos: float | None = None, yscale: str | None = None, log_panels: Collection[str] = (), eig_limit: float | None = None,
 ):
     """Plot `metrics` to <path>.png: one panel per panel name ("panel" or "panel/line"), one line per line name.
     - the line "ema" (the metric with an EMA of the params) is dotted gray, "eig/threshold" dashed gray; `eos`: a constant threshold
     - `smooth`: EMA-smooth the lines in step time (when there are enough points)
     - `step_scale`: the plots show step / step_scale (central flow: GD steps)
     - `LOG_PANELS` and `log_panels` are in log scale; `yscale`: forces this scale on them and on "eig"
+    - `eig_limit`: the "eig" and "sharpness" panels are cut above it
     """
     panels: dict[str, list[str]] = defaultdict(list)
     for name in metrics:
@@ -102,6 +103,8 @@ def plot_metrics(
         log_scale = panel.split("/")[0] in LOG_PANELS or panel in log_panels
         ax.set(title=panel, xlabel="step", yscale=yscale if yscale and (log_scale or panel == "eig") else "log" if log_scale else "linear")
         ax.set_ylim(Y_LIMITS.get(panel))
+        if panel in ("eig", "sharpness") and eig_limit is not None:
+            ax.set_ylim(top=min(ax.get_ylim()[1], eig_limit))
         ax.title.set_fontsize(9)
     fig.savefig(path.with_suffix(".png"), dpi=150)
 

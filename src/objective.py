@@ -202,15 +202,6 @@ def pair_differences(point_grads: Sequence[Vector]) -> tuple[Vector, Vector]:
     return H_offsets, tmap(lambda plus, minus, g: plus + minus - 2 * g, plus_grads, minus_grads, grads)
 
 
-def debiased_ema(decay: float, totals: Vector, weight: Tensor, values: Vector) -> tuple[Vector, Vector, Tensor]:
-    """EMA over the steps of each of the stacked `values` (a new row starts at zero):
-    (the debiased averages, the next `totals`, the next `weight` [k])"""
-    grown = lambda rows, k: torch.cat([rows, rows.new_zeros(k - len(rows), *rows.shape[1:])])
-    totals = tmap(lambda total, value: decay * grown(total, len(value)) + (1 - decay) * value, totals, values)
-    weight = decay * grown(weight, len(next(iter(values.values())))) + (1 - decay)
-    return scaled(totals, 1 / weight), totals, weight
-
-
 def power_iteration(H_eigvecs: Vector, joins: bool) -> Vector:
     """The next eigvecs: Gram-Schmidt of the stacked H u_i, then of seeded noise if one more `joins`"""
     vectors = unstack(H_eigvecs)

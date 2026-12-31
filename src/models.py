@@ -123,20 +123,20 @@ class ResNet(nn.Module):
 class ConvBlock(nn.Module):
     """3x3 conv, `norm`, GeLU, then 2x2 average pooling if `pool`"""
 
-    def __init__(self, in_ch: int, out_ch: int, pool: bool = False):
+    def __init__(self, in_ch: int, out_ch: int, pool: bool = False, mup: bool = False):
         super().__init__()
-        self.conv = nn.Conv2d(in_ch, out_ch, 3, padding=1)
+        self.conv = (Conv2d if mup else nn.Conv2d)(in_ch, out_ch, 3, padding=1)
         self.pool = pool
 
     def forward(self, x: Tensor) -> Tensor:
-        x = F.gelu(norm(self.conv(x), (1, 2, 3)), approximate="tanh")
+        x = F.gelu(norm(self.conv(x), (1, 2, 3)))
         return F.avg_pool2d(x, 2) if self.pool else x
 
 
 class ResidualBlock(nn.Module):
-    def __init__(self, channels: int):
+    def __init__(self, channels: int, mup: bool = False):
         super().__init__()
-        self.block1, self.block2 = ConvBlock(channels, channels), ConvBlock(channels, channels)
+        self.block1, self.block2 = ConvBlock(channels, channels, mup=mup), ConvBlock(channels, channels, mup=mup)
 
     def forward(self, x: Tensor) -> Tensor:
         return x + self.block2(self.block1(x))
@@ -147,20 +147,27 @@ class ResNet9(nn.Module):
     2, 4 and 8 * width channels (the last three pooled), a residual block after the 2nd and the 4th, global average pooling (4x4 there)
     and a linear readout. PyTorch's default init and learning rates (no μP)."""
 
-    def __init__(self, in_shape: tuple[int, ...], out_dim: int, width: int = 64):
+    def __init__(self, in_shape: tuple[int, ...], out_dim: int, width: int = 64, mup: bool = False):
         super().__init__()
         self.layers = nn.Sequential(
-            ConvBlock(in_shape[0], width),
-            ConvBlock(width, 2 * width, pool=True),
-            ResidualBlock(2 * width),
-            ConvBlock(2 * width, 4 * width, pool=True),
-            ConvBlock(4 * width, 8 * width, pool=True),
-            ResidualBlock(8 * width),
+            ConvBlock(in_shape[0], width, mup=mup),
+            ConvBlock(width, 2 * width, pool=True, mup=mup),
+            ResidualBlock(2 * width, mup=mup),
+            ConvBlock(2 * width, 4 * width, pool=True, mup=mup),
+            ConvBlock(4 * width, 8 * width, pool=True, mup=mup),
+            ResidualBlock(8 * width, mup=mup),
         )
-        self.out = nn.Linear(8 * width, out_dim)
+        self.out = Linear(8 * width, out_dim, readout=True) if mup else nn.Linear(8 * width, out_dim)
 
     def forward(self, x: Tensor) -> Tensor:
         return self.out(self.layers(x).mean((2, 3)))
+
+
+class ResNet9MuP(ResNet9):
+    """`ResNet9` in μP: the `Conv2d` and readout `Linear` of this file"""
+
+    def __init__(self, in_shape: tuple[int, ...], out_dim: int, width: int = 64):
+        super().__init__(in_shape, out_dim, width, mup=True)
 
 
 class TransformerBlock(nn.Module):
@@ -218,4 +225,4 @@ class ViT(nn.Module):
         return self.out(norm(x, -1).mean(1))
 
 
-MODELS: dict[str, type[nn.Module]] = {"mlp": MLP, "simple_cnn": SimpleCNN, "cnn": ResNet, "resnet9": ResNet9, "vit": ViT}
+MODELS: dict[str, type[nn.Module]] = {"mlp": MLP, "simple_cnn": SimpleCNN, "cnn": ResNet, "resnet9": ResNet9, "resnet9_muP": ResNet9MuP, "vit": ViT}
