@@ -1,4 +1,4 @@
-import importlib.util
+import ctypes
 import math
 import functools
 from contextlib import contextmanager
@@ -260,7 +260,22 @@ def to_device(tensors, device):
     return tensors
 
 
-HAS_NVML = importlib.util.find_spec("pynvml") is not None  # `torch.cuda.utilization` needs it
+@functools.cache
+def nvml_handle(index: int) -> tuple[ctypes.CDLL, ctypes.c_void_p]:
+    """NVML (the driver's library, no `pynvml`) and its handle of GPU `index`"""
+    nvml = ctypes.CDLL("libnvidia-ml.so.1")
+    nvml.nvmlInit_v2()
+    handle = ctypes.c_void_p()
+    nvml.nvmlDeviceGetHandleByIndex_v2(index, ctypes.byref(handle))
+    return nvml, handle
+
+
+def gpu_utilization(index: int) -> int:
+    """Percent of NVML's last sample period (under 1 s) in which GPU `index` was computing"""
+    nvml, handle = nvml_handle(index)
+    rates = (ctypes.c_uint * 2)()  # gpu, memory
+    nvml.nvmlDeviceGetUtilizationRates(handle, rates)
+    return rates[0]
 
 
 @dataclass
@@ -337,8 +352,7 @@ class TrainLog:
         if update is not None and next(iter(params.values())).is_cuda:
             log(t, gpu_gb=torch.tensor(torch.cuda.max_memory_allocated() / 2**30))
             torch.cuda.reset_peak_memory_stats()
-            if HAS_NVML:
-                log(t, gpu_util=torch.tensor(float(torch.cuda.utilization(self.magic.device))))
+            log(t, gpu_util=torch.tensor(float(gpu_utilization(next(iter(params.values())).get_device()))))
 
     def log_hessian(self, t: int, state: OptimState, update: dict[str, Tensor]):
         """The eigenvalues, curvatures and stability threshold of the batch Hessian at step `t`"""

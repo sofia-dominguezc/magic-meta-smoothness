@@ -7,11 +7,11 @@
 train and retrain are independent (each only needs DIR/config.json); magic needs train; experiments/evaluate.py needs all of them.
 
 Everything saved in DIR is comparable (same config, so same training and same steps `start`-`n_steps` perturbed).
-A saved state (*.pt below) is {"step", "state": asdict(OptimState)} (`Experiment.save_state` / `load_state`); with a
+A saved state (*.pt below) is {"step" (of the config, not the optimizer substep), "state": asdict(OptimState)} (`Experiment.save_state` / `load_state`); with a
 config `bucket` the states are stored there, at the same path from this repo (gs://BUCKET/results/...), the rest stays in DIR:
   DIR/full_model/   start.pt (if start > 0): the state at step `start`, trained once on all the data, from which everything
                     continues; final.pt: the last saved state of `train`, with "log" (`TrainLog.carry`): `train` continues
-                    from it until its step is the last one; checkpoints/<t>.pt (`train --checkpoint-every`): the states `magic`
+                    from it until its step is the last one; checkpoints/<t>.pt (`train --checkpoint-every`, t = the config step): the states `magic`
                     replays from; metrics.pt + metrics.png: the logs up to final.pt
   DIR/retrained/    one dir per retrained model, created when its training starts: perturbation.pt = {weights [N], kind, alpha},
                     final.pt, with "log" = {"ema"}: the EMA of its params (`retrain --ema-decay`)
@@ -207,8 +207,8 @@ class Experiment:
         return path.exists() if self.cfg.bucket is None else self.bucket_fs.exists(self.bucket_path(path))
 
     def save_state(self, path: Path, state: OptimState, step: int, **extra):
-        """Save {"step", "state", **extra} to `path` (in the config's bucket, if any)"""
-        saved = {"step": step, "state": asdict(state.apply(lambda t: t.detach().cpu())), **extra}
+        """Save {"step", "state", **extra} to `path` (in the config's bucket, if any); the saved step is the config's"""
+        saved = {"step": step // self.substeps, "state": asdict(state.apply(lambda t: t.detach().cpu())), **extra}
         if self.cfg.bucket is None:
             path.parent.mkdir(parents=True, exist_ok=True)
             torch.save(saved, path)
@@ -218,24 +218,25 @@ class Experiment:
             self.bucket_fs.pipe_file(self.bucket_path(path), buffer.getvalue())
 
     def load_saved(self, path: Path) -> dict:
-        """What `save_state` saved to `path`"""
+        """What `save_state` saved to `path`, with its step as an optimizer step"""
         file = path if self.cfg.bucket is None else io.BytesIO(self.bucket_fs.cat_file(self.bucket_path(path)))
-        return torch.load(file, weights_only=True)
+        saved = torch.load(file, weights_only=True)
+        return saved | {"step": saved["step"] * self.substeps}
 
     def build_state(self, saved: dict) -> OptimState:
-        """The state saved as `asdict(state)`"""
-        return type(self.init_state)(**saved | self._compile_kwargs(type(self.init_state)))
+        """The state saved as `asdict(state)`, with the config's lr schedule (the saved one counts the substeps of its run)"""
+        return type(self.init_state)(**saved | {"lr": self.init_state.lr} | self._compile_kwargs(type(self.init_state)))
 
     def load_state(self, path: Path) -> OptimState:
         return self.build_state(self.load_saved(path)["state"])
 
     def checkpoints(self) -> dict[int, Path]:
-        """The optimizer steps strictly inside the training with a saved state (DIR/full_model/checkpoints), in order"""
+        """The optimizer steps strictly inside the training with a saved state (DIR/full_model/checkpoints, named by config step), in order"""
         start, n_steps = self.steps
         ckpt_dir = self.dir / "full_model" / "checkpoints"
         names = ckpt_dir.glob("*.pt") if self.cfg.bucket is None else self.bucket_fs.glob(f"{self.bucket_path(ckpt_dir)}/*.pt")
         steps = sorted(int(Path(name).stem) for name in names)
-        return {t: ckpt_dir / f"{t}.pt" for t in steps if start < t < start + n_steps}
+        return {step * self.substeps: ckpt_dir / f"{step}.pt" for step in steps if start < step * self.substeps < start + n_steps}
 
 
 exp_dir = click.argument("exp_dir", type=click.Path(path_type=Path, file_okay=False))
@@ -330,7 +331,7 @@ def train(exp_dir, device, compile, force, num_top_eigs, num_neg_eigs, eig_every
         last = t == start + n_steps
         every = lambda interval: interval and t > first and (t - start) % (interval * exp.substeps) == 0
         if every(checkpoint_every) and not last:
-            exp.save_state(full_dir / "checkpoints" / f"{t}.pt", state, t)
+            exp.save_state(full_dir / "checkpoints" / f"{t // exp.substeps}.pt", state, t)
         if last or every(checkpoint_every):
             exp.save_state(full_dir / "final.pt", state, t, log=to_device(train_log.carry, "cpu"))
             logger.finish(full_dir / "metrics.pt")

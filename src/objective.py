@@ -32,7 +32,7 @@ class LossFn(Protocol):
 
 
 def cross_entropy(out: Tensor, Y: Tensor) -> Tensor:
-    return F.cross_entropy(out, Y, reduction="none")
+    return F.cross_entropy(out, Y, reduction="none", label_smoothing=0.1)
 
 
 def mse(out: Tensor, Y: Tensor) -> Tensor:

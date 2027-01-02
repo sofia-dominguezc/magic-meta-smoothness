@@ -267,13 +267,15 @@ class FastFlowState(OptimState):
     Update the oscillation covariance estimate by GD: Σ <- Σ - a Σ (I - ηC)
 
     - Critical probes: the rows of `sigma` on the first k - 1 eigvecs, the principal axes of the oscillation covariance times their stds.
-    - Spare probe: the last eigvec times `lr * |gradient|`, without force. It joins `sigma` once its curvature reaches the cap.
+    - Spare probe: the last eigvec times `lr * |gradient|`, without force. Once its curvature reaches the cap it joins `sigma`
+      at half the smallest critical std (the first one: at its probe), and takes its first GD step in the next step.
     - Next eigvecs: Gram-Schmidt of the H probe_i (one power iteration of the subspace).
     - Drop: once the smallest critical probe is below the edge and `DROP` times smaller than the largest, the last critical eigvec is the spare again.
     """
 
-    SUBSTEPS: ClassVar[int] = 4
-    DROP: ClassVar[float] = 1000**0.5  # drop last direction if first_std / last_std > DROP
+    SUBSTEPS: ClassVar[int] = 2
+    ALPHA: ClassVar[float] = 0.1  # lr of oscillation covariance
+    DROP: ClassVar[float] = 31.6  # drop last direction if first_std / last_std > DROP
 
     # {name: [k, *shape]} orthonormal, the spare last
     eigvecs: dict[str, Tensor] = group(lambda state: stack([normalized(random_like_params(state))]))
@@ -327,17 +329,17 @@ class FastFlowState(OptimState):
         n_critical = len(probes) - 1
         joins = bool(lr * (curvatures[-1] + self.wd) >= 2)  # the spare is critical: it oscillates, one more eigvec is the spare
         next_eigvecs = power_iteration(H_probes, joins)
-        n_next = n_critical + joins
-        rate = 1 / self.SUBSTEPS
-        kept = (1 - 2 * rate + rate * lr * self.wd) * probes @ gram(self.eigvecs, next_eigvecs)
-        grown = (kept + rate * lr * gram(H_probes, next_eigvecs))[:n_next, :n_next]  # a GD step, on the next critical eigvecs
+        kept = (1 - self.ALPHA * (2 - lr * self.wd)) * probes @ gram(self.eigvecs, next_eigvecs)
+        grown = (kept + self.ALPHA * lr * gram(H_probes, next_eigvecs))[:n_critical, :n_critical]  # a GD step, on the critical eigvecs
         _, stds, axes = torch.linalg.svd(grown)  # the same covariance, on its principal axes
         sigma = stds[:, None] * axes
+        if joins:  # the spare joins on its eigvec at half the smallest std (the first one: at its probe)
+            sigma = torch.block_diag(sigma, stds[-1] / 2 if n_critical else probes[-1, -1])
         shrinks = n_critical > 1 and not joins and bool(lr * (curvatures[-2] + self.wd) < 2)  # the smallest critical probe
         if shrinks and bool(self.DROP * stds[-1] < stds[0]):  # the last critical eigvec is the spare again, the spare is dropped
             next_eigvecs = tmap(lambda rows: rows[:-1], next_eigvecs)
             sigma = sigma[:-1, :-1]
-        return next_eigvecs, sigma, F.pad(grown[:n_critical].square().sum(1), (0, 1))
+        return next_eigvecs, sigma, F.pad(grown.square().sum(1), (0, 1))
 
     @property
     def stability_threshold(self) -> float:
