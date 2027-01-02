@@ -192,7 +192,7 @@ def evaluate(exp_dir: Path, device: str = "cpu", show: bool = True, extra_step: 
     exp = Experiment(exp_dir, device)
     cfg = exp.cfg
     runs = {d: torch.load(d / "perturbation.pt", weights_only=True)
-            for d in sorted((exp_dir / "retrained").glob("*"), key=lambda d: natural(d.name)) if (d / "final.pt").exists()}  # dir -> {weights, kind, alpha}
+            for d in sorted((exp_dir / "retrained").glob("*"), key=lambda d: natural(d.name)) if exp.state_exists(d / "final.pt")}  # dir -> {weights, kind, alpha}
     if not runs:
         raise click.UsageError(f"no retrained models in {exp_dir / 'retrained'}: run `python main.py retrain`")
     out_dir = exp_dir / "evaluation"

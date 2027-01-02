@@ -7,7 +7,8 @@
 train and retrain are independent (each only needs DIR/config.json); magic needs train; experiments/evaluate.py needs all of them.
 
 Everything saved in DIR is comparable (same config, so same training and same steps `start`-`n_steps` perturbed).
-A saved state (*.pt below) is {"step", "state": asdict(OptimState)} (`Experiment.save_state` / `load_state`):
+A saved state (*.pt below) is {"step", "state": asdict(OptimState)} (`Experiment.save_state` / `load_state`); with a
+config `bucket` the states are stored there, at the same path from this repo (gs://BUCKET/results/...), the rest stays in DIR:
   DIR/full_model/   start.pt (if start > 0): the state at step `start`, trained once on all the data, from which everything
                     continues; final.pt: the last saved state of `train`, with "log" (`TrainLog.carry`): `train` continues
                     from it until its step is the last one; checkpoints/<t>.pt (`train --checkpoint-every`): the states `magic`
@@ -25,6 +26,7 @@ experiments/ compares them (experiments/evaluate.py), tunes the lr (experiments/
 """
 from PIL.ImageEnhance import Sharpness
 
+import io
 import json
 import shutil
 import click
@@ -66,9 +68,11 @@ class ExperimentConfig:
     n_steps: int = 400  # gradient descent steps (the central flow, fastflow: SUBSTEPS optimizer steps each, see `Experiment.steps`)
     start: int = 0  # train for this many steps before changing weights/logging
     dtype: str = "fp32"  # or bf16: fp32 states with bfloat16 autocast, tf32: fp32 with TF32 convolutions and matmuls (GPU)
+    bucket: str | None = None  # Cloud Storage bucket (and folder) the saved states are stored in (None: in the experiment dir)
 
 
 DTYPES = ["fp32", "bf16", "tf32"]
+REPO = Path(__file__).resolve().parent
 LR_SCHEDULES = ["constant", "cosine"]
 
 
@@ -183,30 +187,55 @@ class Experiment:
         if self.cfg.start == 0:
             return self.init_state
         path = self.dir / "full_model" / "start.pt"
-        if path.exists():
+        if self.state_exists(path):
             return self.load_state(path)
         click.echo(f"training the base model to step {self.cfg.start}")
         state = self.magic.train(self.init_state, n_steps=self.steps[0])
         self.save_state(path, state, self.steps[0])
         return state
 
+    @cached_property
+    def bucket_fs(self):
+        import gcsfs
+        return gcsfs.GCSFileSystem()
+
+    def bucket_path(self, path: Path) -> str:
+        """`path` in the config's bucket: the same path from the repo"""
+        return f"{self.cfg.bucket}/{path.resolve().relative_to(REPO)}"
+
+    def state_exists(self, path: Path) -> bool:
+        return path.exists() if self.cfg.bucket is None else self.bucket_fs.exists(self.bucket_path(path))
+
     def save_state(self, path: Path, state: OptimState, step: int, **extra):
-        """Save {"step", "state", **extra} to `path`"""
-        path.parent.mkdir(parents=True, exist_ok=True)
-        torch.save({"step": step, "state": asdict(state.apply(lambda t: t.detach().cpu())), **extra}, path)
+        """Save {"step", "state", **extra} to `path` (in the config's bucket, if any)"""
+        saved = {"step": step, "state": asdict(state.apply(lambda t: t.detach().cpu())), **extra}
+        if self.cfg.bucket is None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            torch.save(saved, path)
+        else:
+            buffer = io.BytesIO()
+            torch.save(saved, buffer)
+            self.bucket_fs.pipe_file(self.bucket_path(path), buffer.getvalue())
+
+    def load_saved(self, path: Path) -> dict:
+        """What `save_state` saved to `path`"""
+        file = path if self.cfg.bucket is None else io.BytesIO(self.bucket_fs.cat_file(self.bucket_path(path)))
+        return torch.load(file, weights_only=True)
 
     def build_state(self, saved: dict) -> OptimState:
         """The state saved as `asdict(state)`"""
         return type(self.init_state)(**saved | self._compile_kwargs(type(self.init_state)))
 
     def load_state(self, path: Path) -> OptimState:
-        return self.build_state(torch.load(path, weights_only=True)["state"])
+        return self.build_state(self.load_saved(path)["state"])
 
     def checkpoints(self) -> dict[int, Path]:
         """The optimizer steps strictly inside the training with a saved state (DIR/full_model/checkpoints), in order"""
         start, n_steps = self.steps
-        paths = {int(path.stem): path for path in (self.dir / "full_model" / "checkpoints").glob("*.pt")}
-        return {t: paths[t] for t in sorted(paths) if start < t < start + n_steps}
+        ckpt_dir = self.dir / "full_model" / "checkpoints"
+        names = ckpt_dir.glob("*.pt") if self.cfg.bucket is None else self.bucket_fs.glob(f"{self.bucket_path(ckpt_dir)}/*.pt")
+        steps = sorted(int(Path(name).stem) for name in names)
+        return {t: ckpt_dir / f"{t}.pt" for t in steps if start < t < start + n_steps}
 
 
 exp_dir = click.argument("exp_dir", type=click.Path(path_type=Path, file_okay=False))
@@ -241,6 +270,7 @@ def main():
 @click.option("--n-steps", type=int, default=400, show_default=True)
 @click.option("--start", type=int, default=0, show_default=True, help="perturb / differentiate the training weights from this step on (trained on all the data before)")
 @click.option("--dtype", type=click.Choice(DTYPES), default="fp32", show_default=True, help="bf16: fp32 states, model forward in bfloat16; tf32: TF32 convolutions and matmuls on the GPU (fp32: exact ones)")
+@click.option("--bucket", type=str, default=None, help="Cloud Storage bucket (and folder, e.g. my-bucket/me) to store the saved states in (start.pt, final.pt, checkpoints), at the same path from the repo; metrics and plots stay in DIR (default: everything in DIR)")
 def new(exp_dir: Path, **kwargs):
     cfg = ExperimentConfig(**kwargs)
     if cfg.augment and cfg.dataset != "cifar10":
@@ -254,7 +284,7 @@ def new(exp_dir: Path, **kwargs):
 
 
 @main.command(help="Train the full model on all the data from step `start`, with the logs (see `magic.TrainLog`), into DIR/full_model: "
-              "final.pt, metrics.pt and metrics.png. A killed run continues from its last checkpoint (--checkpoint-every); "
+              "final.pt, metrics.pt and metrics.png, rewritten at every checkpoint. A killed run continues from its last checkpoint (--checkpoint-every); "
               "a finished one is skipped unless --force.")
 @exp_dir
 @device_option
@@ -265,22 +295,22 @@ def new(exp_dir: Path, **kwargs):
 @click.option("--eig-every", type=int, default=10, show_default=True, help="log the eigenvalues and curvature every this many steps")
 @click.option("--curvature/--no-curvature", default=False, help="log ||Hv|| / ||v|| and v^T H v / v^T v of the batch Hessian along the gradient, the tangent (if --tangent) and params - EMA (one HVP each)")
 @click.option("--tangent/--no-tangent", default=False, help="log the norm of ds_t/ds_0 v for a random v (forward-mode AD through the training)")
-@click.option("--eval-every", type=int, default=100, show_default=True, help="log the test loss and metrics every this many steps (0: never)")
+@click.option("--eval-every", type=int, default=100, show_default=True, help="log the test loss and metrics every this many steps of the config (0: never)")
 @click.option("--n-test", type=int, default=0, show_default=True, help="test examples (a fresh random subset at each eval, the whole test set at the last step) the test loss is logged on (0: always the whole test set)")
 @click.option("--ema-decay", type=float, default=0.9, show_default=True, help="also log the test loss and metrics of the EMA of the params with this decay, the direction params - EMA of --curvature (0: don't; centralflow: only with --curvature)")
 @click.option("--checkpoint-every", type=int, default=0, show_default=True, help="save the state every this many steps (0: only the final one): a killed train continues from the last one, and magic replays only between them")
-@click.option("--plot-every", type=int, default=500, show_default=True, help="every this many steps, redraw the plot of the metrics and save the state as final.pt, overwritten: a killed train continues from it (0: only at the checkpoints)")
 @show_option
-def train(exp_dir, device, compile, force, num_top_eigs, num_neg_eigs, eig_every, curvature, tangent, eval_every, n_test, ema_decay, checkpoint_every, plot_every, show):
+def train(exp_dir, device, compile, force, num_top_eigs, num_neg_eigs, eig_every, curvature, tangent, eval_every, n_test, ema_decay, checkpoint_every, show):
     exp = Experiment(exp_dir, device, compile)
     full_dir = exp_dir / "full_model"
+    full_dir.mkdir(parents=True, exist_ok=True)
     start, n_steps = exp.steps
     logger = Logger(exp.name, step_scale=exp.substeps, smooth=exp.smooth_plots, eig_limit=exp.eig_limit)
-    if force:
+    if force and exp.cfg.bucket is None:  # (in a bucket nothing is deleted: the states are overwritten)
         shutil.rmtree(full_dir / "checkpoints", ignore_errors=True)
         (full_dir / "final.pt").unlink(missing_ok=True)
-    if (full_dir / "final.pt").exists():
-        saved = torch.load(full_dir / "final.pt", weights_only=True)
+    if not force and exp.state_exists(full_dir / "final.pt"):
+        saved = exp.load_saved(full_dir / "final.pt")
         if saved["step"] == start + n_steps:
             click.echo(f"{full_dir / 'final.pt'} exists (--force to retrain)")
             return
@@ -294,14 +324,14 @@ def train(exp_dir, device, compile, force, num_top_eigs, num_neg_eigs, eig_every
     train_log = TrainLog(
         magic=exp.magic, logger=logger, test_loader=exp.test_loader,
         n_top_eigs=num_top_eigs, n_neg_eigs=num_neg_eigs, eig_every=eig_every, curvature=curvature, tangent=tangent,
-        eval_every=eval_every, n_test=min(n_test, len(exp.test_ds)) or None, ema_decay=ema_decay, carry=carry,
+        eval_every=eval_every * exp.substeps, n_test=min(n_test, len(exp.test_ds)) or None, ema_decay=ema_decay, carry=carry,
     )
     for t, state in train_log.train.trace(state, n_steps=start + n_steps - first, start=first):
         last = t == start + n_steps
         every = lambda interval: interval and t > first and (t - start) % (interval * exp.substeps) == 0
         if every(checkpoint_every) and not last:
             exp.save_state(full_dir / "checkpoints" / f"{t}.pt", state, t)
-        if last or every(checkpoint_every) or every(plot_every):
+        if last or every(checkpoint_every):
             exp.save_state(full_dir / "final.pt", state, t, log=to_device(train_log.carry, "cpu"))
             logger.finish(full_dir / "metrics.pt")
     logger.finish(full_dir / "metrics.pt")  # (with the logs of the last state)
@@ -331,7 +361,7 @@ def retrain(exp_dir, device, compile, kind, alphas, n_subsets, ema_decay):
             try:
                 run_dir.mkdir(parents=True)  # (atomic: claims the model)
             except FileExistsError:
-                if not (run_dir / "final.pt").exists():
+                if not exp.state_exists(run_dir / "final.pt"):
                     click.echo(f"skipping {run_dir}: no final.pt (being trained, or killed: delete it to train it again)")
                 continue
             weights = exp.train_ds.weights(kind, alpha, index=index)
@@ -388,7 +418,7 @@ def magic(exp_dir, device, compile, n_test, n_subsets, passes, show):
     exp = Experiment(exp_dir, device, compile)
     start, n_steps = exp.steps
     final_path = exp_dir / "full_model" / "final.pt"
-    saved = torch.load(final_path, weights_only=True) if final_path.exists() else None
+    saved = exp.load_saved(final_path) if exp.state_exists(final_path) else None
     if saved is None or saved["step"] < start + n_steps:
         raise click.UsageError(f"no trained model {final_path}: run `python main.py train` first")
     magic_dir = exp_dir / "magic"

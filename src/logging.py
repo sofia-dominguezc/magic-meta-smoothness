@@ -13,7 +13,7 @@ import torch
 from torch import Tensor
 
 EMA_HALF_LIFE = 10  # steps, for the smoothing of the plots (whatever the logging interval)
-LOG_PANELS = ("d_state", "d_weights", "param_norm", "grad_norm", "tangent_norm")  # panels in log scale
+LOG_PANELS = ("d_state", "d_weights", "param_norm", "grad_norm", "tangent_norm", "oscillation")  # panels in log scale
 Y_LIMITS = {"eig_residual": (0, 0.5)}  # fixed y range of a panel
 EIG_STATS = ("eig_iters", "n_critical", "oscillation")  # a second-order step's stats, eig-related
 
@@ -79,9 +79,12 @@ def plot_metrics(
     for ax, (panel, names) in zip(axes, panels.items()):
         n_colored = 0
         for name in names:
-            steps, arr = metrics[name]["step"].numpy() / step_scale, metrics[name]["value"].numpy()
+            steps, arr = metrics[name]["step"].numpy(), metrics[name]["value"].numpy().astype(np.float64)
             order = np.argsort(steps, kind="stable")  # (MAGIC logs the steps in reverse)
-            steps, arr = steps[order], arr[order]
+            steps, arr = steps[order] / step_scale, arr[order]
+            breaks = np.flatnonzero(np.diff(steps[order]) > np.diff(steps[order]).min(initial=np.inf)) + 1  # steps the line skipped: cut there
+            smoothed = np.insert(ema_smooth(steps, arr), breaks, np.nan)
+            steps, arr = np.insert(steps, breaks, np.nan), np.insert(arr, breaks, np.nan)
             label = name.rpartition("/")[2] if "/" in name else None
             if label == "ema":
                 color, ls, label = "0.45", ":", "ema of params"
@@ -93,7 +96,7 @@ def plot_metrics(
             style = ls if len(steps) > 1 and steps[1] - steps[0] <= 1 else f"o{ls}"  # not per-step: show the points
             if smooth and len(steps) >= 20 and panel != "lr" and color != "0.45":
                 ax.plot(steps, arr, style, alpha=0.3, lw=0.8, ms=2, color=color)
-                ax.plot(steps, ema_smooth(steps, arr), ls, lw=1.2, color=color, label=label)
+                ax.plot(steps, smoothed, ls, lw=1.2, color=color, label=label)
             else:
                 ax.plot(steps, arr, style, ms=3, lw=1, color=color, label=label)
         if panel == "eig" and eos is not None:

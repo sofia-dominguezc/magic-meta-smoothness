@@ -42,7 +42,7 @@ def saved_state(exp: Experiment, step: int) -> OptimState:
     """The state of the full model's training at the optimizer step `step` (final.pt, a checkpoint or the start state)"""
     first, n_steps = exp.steps
     if step == first + n_steps:
-        saved = torch.load(exp.dir / "full_model" / "final.pt", weights_only=True)
+        saved = exp.load_saved(exp.dir / "full_model" / "final.pt")
         assert saved["step"] == step, f"{exp.dir}: training stopped at step {saved['step']}"
         return exp.build_state(saved["state"])
     if step == first:

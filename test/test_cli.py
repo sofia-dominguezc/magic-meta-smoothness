@@ -259,3 +259,23 @@ def test_flows_vs_gd(tmp_path, float64):
     assert (tmp_path / "vs_gd" / "metrics.png").exists()
     assert not any("cf" in name for name in flows_vs_gd(tmp_path, cf=False, n_test=20))
     assert not any("ff" in name for name in flows_vs_gd(tmp_path, ff=False, n_test=20))
+
+
+def test_bucket_stores_states(tmp_path, monkeypatch):
+    """`new --bucket`: the states go to the bucket at the same path from the repo, the metrics and plots stay in the dir"""
+    import fsspec
+    import main as cli
+    bucket_fs = fsspec.filesystem("memory")
+    monkeypatch.setattr(cli, "REPO", tmp_path)
+    monkeypatch.setattr(cli.Experiment, "bucket_fs", bucket_fs)
+    exp_dir, runner = tmp_path / "results" / "run", CliRunner()
+    new = ["--dataset", "majority", "--model", "mlp", "--width", "16", "--lr", "0.1", "--n-steps", "8", "--start", "2", "--bucket", "lab/me"]
+    for args in [["new", str(exp_dir), *new], ["train", str(exp_dir), "--checkpoint-every", "3", "--no-show"],
+                 ["retrain", str(exp_dir), "--n-subsets", "1"], ["magic", str(exp_dir), "--no-show"]]:
+        result = runner.invoke(main, args, catch_exceptions=False)
+        assert result.exit_code == 0, result.output
+    stored = sorted(name.removeprefix("/lab/me/results/run/") for name in bucket_fs.find("/lab/me"))
+    assert stored == ["full_model/checkpoints/5.pt", "full_model/final.pt", "full_model/start.pt", "retrained/randn_0.05_0/final.pt"]
+    assert not list(exp_dir.rglob("final.pt")) + list(exp_dir.rglob("start.pt")) + list(exp_dir.rglob("checkpoints"))
+    assert (exp_dir / "full_model" / "metrics.pt").exists() and (exp_dir / "full_model" / "metrics.png").exists()
+    assert (exp_dir / "magic" / "1_examples_0" / "linearization.pt").exists()
